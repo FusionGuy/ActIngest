@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Configuration;
+
 namespace ActIngest;
 
 /// <summary>
@@ -61,19 +63,27 @@ internal sealed class AppSettings
     /// <returns>Populated AppSettings object</returns>
     public static AppSettings FromEnvironment()
     {
+        // Load configuration from optional JSON files and environment variables.
+        var cfg = new ConfigurationBuilder()
+            .SetBasePath(Directory.GetCurrentDirectory())
+            .AddJsonFile("appsettings.json", optional: true)
+            .AddJsonFile("appsettings.local.json", optional: true)
+            .AddEnvironmentVariables()
+            .Build();
+
         var s = new AppSettings
         {
-            AzureOpenAiEndpoint = GetRequired("AZURE_OPENAI_ENDPOINT"),
-            AzureOpenAiApiKey = GetRequired("AZURE_OPENAI_API_KEY"),
-            EmbeddingDeployment = GetRequired("AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT"),
-            AzureSearchEndpoint = GetRequired("AZURE_SEARCH_ENDPOINT"),
-            AzureSearchAdminKey = GetRequired("AZURE_SEARCH_ADMIN_KEY"),
-            IndexName = GetOptional("AZURE_SEARCH_INDEX", "autotheft-index"),
-            CsvPath = GetOptional("CSV_PATH", "marc_exportcsv.csv"),
-            BatchSize = int.TryParse(Environment.GetEnvironmentVariable("BATCH_SIZE"), out var bs) && bs > 0 ? bs : 16,
-            MaxContentChars = int.TryParse(Environment.GetEnvironmentVariable("MAX_CONTENT_CHARS"), out var mc) && mc > 0 ? mc : 12000,
-            MaxRows = int.TryParse(Environment.GetEnvironmentVariable("MAX_ROWS"), out var mr) && mr > 0 ? mr : null,
-            AzureOpenAiApiVersion = GetOptional("AZURE_OPENAI_API_VERSION", "2024-06-01")
+            AzureOpenAiEndpoint = GetRequired(cfg, "AZURE_OPENAI_ENDPOINT", "AzureOpenAI:Endpoint"),
+            AzureOpenAiApiKey = GetRequired(cfg, "AZURE_OPENAI_API_KEY", "AzureOpenAI:ApiKey"),
+            EmbeddingDeployment = GetRequired(cfg, "AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "AzureOpenAI:EmbeddingsDeployment"),
+            AzureSearchEndpoint = GetRequired(cfg, "AZURE_SEARCH_ENDPOINT", "AzureSearch:Endpoint"),
+            AzureSearchAdminKey = GetRequired(cfg, "AZURE_SEARCH_ADMIN_KEY", "AzureSearch:AdminKey"),
+            IndexName = GetOptional(cfg, "AZURE_SEARCH_INDEX", "autotheft-index", "AzureSearch:IndexName"),
+            CsvPath = GetOptional(cfg, "CSV_PATH", "marc_exportcsv.csv", "Ingest:CsvPath"),
+            BatchSize = int.TryParse(GetOptional(cfg, "BATCH_SIZE", string.Empty, "Ingest:BatchSize"), out var bs) && bs > 0 ? bs : 16,
+            MaxContentChars = int.TryParse(GetOptional(cfg, "MAX_CONTENT_CHARS", string.Empty, "Ingest:MaxContentChars"), out var mc) && mc > 0 ? mc : 12000,
+            MaxRows = int.TryParse(GetOptional(cfg, "MAX_ROWS", string.Empty, "Ingest:MaxRows"), out var mr) && mr > 0 ? mr : null,
+            AzureOpenAiApiVersion = GetOptional(cfg, "AZURE_OPENAI_API_VERSION", "2024-06-01", "AzureOpenAI:ApiVersion")
         };
 
         // Validate existence of required CSV source file.
@@ -105,25 +115,34 @@ internal sealed class AppSettings
     /// </summary>
     /// <param name="name">Environment variable name</param>
     /// <returns>Value of environment variable</returns>
-    private static string GetRequired(string name)
+    private static string GetRequired(IConfiguration cfg, string envName, string? jsonKey = null)
     {
-        var value = Environment.GetEnvironmentVariable(name);
-        if (string.IsNullOrWhiteSpace(value))
+        var value = Environment.GetEnvironmentVariable(envName);
+        if (!string.IsNullOrWhiteSpace(value)) return value;
+        if (!string.IsNullOrWhiteSpace(jsonKey))
         {
-            throw new InvalidOperationException($"Missing required environment variable: {name}");
+            var jv = cfg[jsonKey];
+            if (!string.IsNullOrWhiteSpace(jv)) return jv;
         }
-        return value;
+        // Also check flat key in JSON
+        var flat = cfg[envName];
+        if (!string.IsNullOrWhiteSpace(flat)) return flat;
+        throw new InvalidOperationException($"Missing required environment variable: {envName}");
     }
 
     /// <summary>
-    /// Gets an optional environment variable, returning fallback if missing.
+    /// Gets an optional environment/config variable, returning fallback if missing.
     /// </summary>
-    /// <param name="name">Environment variable name</param>
-    /// <param name="fallback">Fallback value if not present</param>
-    /// <returns>Value or fallback</returns>
-    private static string GetOptional(string name, string fallback)
+    private static string GetOptional(IConfiguration cfg, string envName, string fallback, string? jsonKey = null)
     {
-        var value = Environment.GetEnvironmentVariable(name);
-        return string.IsNullOrWhiteSpace(value) ? fallback : value;
+        var value = Environment.GetEnvironmentVariable(envName);
+        if (!string.IsNullOrWhiteSpace(value)) return value;
+        if (!string.IsNullOrWhiteSpace(jsonKey))
+        {
+            var jv = cfg[jsonKey];
+            if (!string.IsNullOrWhiteSpace(jv)) return jv;
+        }
+        var flat = cfg[envName];
+        return string.IsNullOrWhiteSpace(flat) ? fallback : flat;
     }
 }

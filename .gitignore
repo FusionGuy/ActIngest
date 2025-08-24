@@ -20,3 +20,9 @@ obj/
 
 # Logs
 *.log
+
+# Local config (do not commit secrets)
+appsettings.local.json
+
+# Ignore sensitive configuration
+appsettings.json

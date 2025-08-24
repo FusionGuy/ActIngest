@@ -28,6 +28,13 @@ internal class Program
         {
             // Load configuration from environment variables.
             var settings = AppSettings.FromEnvironment();
+
+            // Check for '-report' command-line argument
+            if (args.Any(a => a.Equals("-report", StringComparison.OrdinalIgnoreCase)))
+            {
+                await GenerateTheftRecoveryReport(settings.CsvPath);
+                return 0;
+            }
             settings.PrintSummary();
 
             // Initialize clients
@@ -98,7 +105,8 @@ internal class Program
                     }
 
                     // Create a stable id based on file name and row number
-                    string id = $"{Path.GetFileName(settings.CsvPath)}:{rowNumber}";
+                    string fileName = Path.GetFileNameWithoutExtension(settings.CsvPath);
+                    string id = $"{fileName}-{rowNumber}";
                     doc["id"] = id;
                     doc["content"] = content;
                     doc["source"] = Path.GetFullPath(settings.CsvPath);
@@ -135,6 +143,153 @@ internal class Program
             Console.Error.WriteLine(ex);
             return 1;
         }
+    }
+
+    /// <summary>
+    /// Generates a grid-based summarization report for vehicle theft/recovery statistics.
+    /// </summary>
+    /// <param name="csvPath">Path to the CSV dataset.</param>
+    private static async Task GenerateTheftRecoveryReport(string csvPath)
+    {
+        // Use CsvHelper for reading the CSV file
+        using var reader = new StreamReader(csvPath);
+        using var csv = new CsvHelper.CsvReader(reader, CultureInfo.InvariantCulture);
+
+        // Use StringBuilder for report content
+        var sb = new System.Text.StringBuilder();
+
+        // Read headers
+        await csv.ReadAsync();
+        csv.ReadHeader();
+        var headers = csv.HeaderRecord ?? Array.Empty<string>();
+
+        // Indices for target fields
+        var theftCityIdx = Array.FindIndex(headers, h => h.Contains("Theft City", StringComparison.OrdinalIgnoreCase));
+        var theftAreaIdx = Array.FindIndex(headers, h => h.Contains("Theft Area", StringComparison.OrdinalIgnoreCase));
+        var theftStateIdx = Array.FindIndex(headers, h => h.Contains("Theft State", StringComparison.OrdinalIgnoreCase));
+        var makeIdx = Array.FindIndex(headers, h => h.Equals("Make", StringComparison.OrdinalIgnoreCase));
+        var modelIdx = Array.FindIndex(headers, h => h.Equals("Model", StringComparison.OrdinalIgnoreCase));
+        var yearIdx = Array.FindIndex(headers, h => h.Equals("Year", StringComparison.OrdinalIgnoreCase));
+        var colorIdx = Array.FindIndex(headers, h => h.Equals("Color", StringComparison.OrdinalIgnoreCase));
+        var vinIdx = Array.FindIndex(headers, h => h.Equals("VIN", StringComparison.OrdinalIgnoreCase));
+        var recoveryDateIdx = Array.FindIndex(headers, h => h.Contains("Recovery Date", StringComparison.OrdinalIgnoreCase));
+        var theftDateIdx = Array.FindIndex(headers, h => h.Contains("Theft Date", StringComparison.OrdinalIgnoreCase));
+        var theftStateIdx2 = theftStateIdx; // For table consistency
+
+        // Summary structures
+        var totalThefts = 0;
+        var recoveredTotal = 0;
+        var cityStats = new Dictionary<string, (int thefts, int recoveries, Dictionary<string, int> carModelCounts, List<(string? state, string? vin, string? make, string? model, string? year, string? color, bool recovered)>)>(StringComparer.OrdinalIgnoreCase);
+
+        // NEW: Per-location, per-year theft count for projection
+        var locationYearThefts = new Dictionary<string, SortedDictionary<int, int>>(StringComparer.OrdinalIgnoreCase);
+
+        // Grid analysis
+        while (await csv.ReadAsync())
+        {
+            totalThefts++;
+            string city = theftCityIdx >= 0 ? csv.GetField(theftCityIdx) : "";
+            string area = theftAreaIdx >= 0 ? csv.GetField(theftAreaIdx) : "";
+            string state = theftStateIdx >= 0 ? csv.GetField(theftStateIdx) : "";
+            string make = makeIdx >= 0 ? csv.GetField(makeIdx) : "";
+            string model = modelIdx >= 0 ? csv.GetField(modelIdx) : "";
+            string year = yearIdx >= 0 ? csv.GetField(yearIdx) : "";
+            string color = colorIdx >= 0 ? csv.GetField(colorIdx) : "";
+            string vin = vinIdx >= 0 ? csv.GetField(vinIdx) : "";
+            string keyLocation = !string.IsNullOrWhiteSpace(area) ? area : (!string.IsNullOrWhiteSpace(city) ? city : state);
+
+            if (string.IsNullOrWhiteSpace(keyLocation)) keyLocation = "Unknown";
+
+            // Parse theft year for projection
+            int theftYear = 0;
+            if (theftDateIdx >= 0)
+            {
+                var theftDateStr = csv.GetField(theftDateIdx);
+                if (!string.IsNullOrWhiteSpace(theftDateStr) &&
+                    DateTime.TryParse(theftDateStr, out var theftDate))
+                {
+                    theftYear = theftDate.Year;
+                }
+            }
+            if (theftYear > 0)
+            {
+                if (!locationYearThefts.TryGetValue(keyLocation, out var yearMap))
+                    yearMap = locationYearThefts[keyLocation] = new SortedDictionary<int, int>();
+                if (!yearMap.ContainsKey(theftYear))
+                    yearMap[theftYear] = 0;
+                yearMap[theftYear]++;
+            }
+
+            bool isRecovered = recoveryDateIdx >= 0 && !string.IsNullOrWhiteSpace(csv.GetField(recoveryDateIdx));
+            if (isRecovered)
+                recoveredTotal++;
+
+            if (!cityStats.TryGetValue(keyLocation, out var stats))
+                stats = (0, 0, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), new List<(string?, string?, string?, string?, string?, string?, bool)>());
+            stats.thefts++;
+            if (isRecovered)
+                stats.recoveries++;
+
+            string makeModel = $"{make} {model}".Trim();
+            if (!string.IsNullOrWhiteSpace(makeModel))
+            {
+                if (!stats.carModelCounts.ContainsKey(makeModel))
+                    stats.carModelCounts[makeModel] = 0;
+                stats.carModelCounts[makeModel]++;
+            }
+            // Add this theft to detail list
+            stats.Item4.Add((state, vin, make, model, year, color, isRecovered));
+            cityStats[keyLocation] = stats;
+        }
+
+        // Output markdown grid report to StringBuilder
+        sb.AppendLine("# Vehicle Theft and Recovery Statistics Report\n");
+        sb.AppendLine("| Location               | State      | Total Thefts | % Recovered | Most Stolen Make/Model | Recovery Rate |");
+        sb.AppendLine("|------------------------|------------|--------------|-------------|------------------------|---------------|");
+        // Find most recent year in any location
+        int maxYear = locationYearThefts.Values.SelectMany(d => d.Keys).DefaultIfEmpty().Max();
+        int nextYear = maxYear > 0 ? maxYear + 1 : DateTime.UtcNow.Year + 1;
+
+        foreach (var (location, stats) in cityStats.OrderByDescending(kv => kv.Value.thefts).Take(25))
+        {
+            var mostStolen = stats.carModelCounts.OrderByDescending(c => c.Value).FirstOrDefault();
+            var percentRecovered = stats.thefts > 0 ? (stats.recoveries * 100.0 / stats.thefts) : 0;
+            var firstState = stats.Item4.FirstOrDefault().state ?? "";
+
+            // Projected thefts calculation for next year removed per user request.
+
+            sb.AppendLine($"| {location,-22} | {firstState,-10} | {stats.thefts,12} | {percentRecovered,11:N1}% | {mostStolen.Key ?? "N/A",-22} | {percentRecovered,11:N1}% |");
+        }
+
+        sb.AppendLine("\n## Per-Location Vehicle Details (sampled, max 10 per location):\n");
+        sb.AppendLine("| Location | State | VIN | Make | Model | Year | Color | Recovered |");
+        sb.AppendLine("|----------|-------|-----|------|-------|------|-------|-----------|");
+        foreach (var (location, stats) in cityStats.OrderByDescending(kv => kv.Value.thefts).Take(25))
+        {
+            foreach (var detail in stats.Item4.Take(10)) // Up to 10 samples per location
+            {
+                sb.AppendLine($"| {location} | {detail.state ?? ""} | {detail.vin ?? ""} | {detail.make ?? ""} | {detail.model ?? ""} | {detail.year ?? ""} | {detail.color ?? ""} | {(detail.recovered ? "Yes" : "No")} |");
+            }
+        }
+
+        sb.AppendLine("\n## Overall Statistics:\n");
+        sb.AppendLine($"- Total thefts: {totalThefts}");
+        sb.AppendLine($"- Total recovered: {recoveredTotal}");
+        sb.AppendLine($"- Global recovery percentage: {((recoveredTotal * 100.0) / (totalThefts > 0 ? totalThefts : 1)):N2}%\n");
+
+        sb.AppendLine("## Notes for LLM trainers:");
+        sb.AppendLine("- All statistics computed per location are based on area, city, or state in priority order.");
+        sb.AppendLine("- Most stolen vehicle make/model is shown per location.");
+        sb.AppendLine("- Recovery percentage: how many stolen vehicles in this area were recovered.");
+        sb.AppendLine("- The per-location detail table includes VIN, color, year, and recovered status fields, for 10 representative vehicles per area.");
+        sb.AppendLine("- This table can be used to answer complex LLM queries such as recovery rate in a location, most commonly stolen model per area, or trends if computed over time.");
+
+        // Write report to file in program root directory
+        var reportPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TheftRecoveryReport.md");
+        File.WriteAllText(reportPath, sb.ToString());
+
+        // Print report location
+        Console.WriteLine($"Report has been generated: {reportPath}");
     }
 
     /// <summary>
@@ -194,7 +349,7 @@ internal class Program
                 {
                     throw new RequestFailedException((int)resp.StatusCode, $"Embeddings request failed: {(int)resp.StatusCode} {resp.ReasonPhrase}. Body: {respContent}");
                 }
-                var eresp = System.Text.Json.JsonSerializer.Deserialize<EmbeddingsResponse>(respContent);
+                var eresp = System.Text.Json.JsonSerializer.Deserialize<EmbeddingsResponse>(respContent, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                 if (eresp?.Data == null)
                 {
                     throw new InvalidOperationException("Embeddings response missing data.");
@@ -236,6 +391,7 @@ internal class Program
         /// <summary>
         /// Texts to embed
         /// </summary>
+        [System.Text.Json.Serialization.JsonPropertyName("input")]
         public List<string> Input { get; set; } = new();
     }
 
@@ -247,6 +403,7 @@ internal class Program
         /// <summary>
         /// Data returned for each embedding.
         /// </summary>
+        [System.Text.Json.Serialization.JsonPropertyName("data")]
         public List<EmbeddingData> Data { get; set; } = new();
     }
 
@@ -258,10 +415,12 @@ internal class Program
         /// <summary>
         /// Index of input in batch.
         /// </summary>
+        [System.Text.Json.Serialization.JsonPropertyName("index")]
         public int Index { get; set; }
         /// <summary>
         /// Embedding vector for input text.
         /// </summary>
+        [System.Text.Json.Serialization.JsonPropertyName("embedding")]
         public List<float> Embedding { get; set; } = new();
     }
 
