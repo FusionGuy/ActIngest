@@ -1,64 +1,106 @@
-# ActIngest: CSV to Azure AI Search Vector Index (C# / .NET 8)
+# ActIngest: CSV to Azure AI Search Vector Index (.NET 8 / C#)
 
-This console app reads a CSV file, generates embeddings using Azure OpenAI, and creates/uploads an Azure AI Search index with a vector field for hybrid/vector search.
+> **Security Notice**  
+> The `appsettings.json` file is required for local development and contains sensitive keys and endpoints. This file is now ignored by git (see `.gitignore`) to help prevent accidental exposure. Do not commit actual secrets to version control.
 
-It assumes the CSV's first line contains column titles (headers). Each row becomes a document with:
-- id: "<fileName>:<rowNumber>"
-- content: concatenation of "Header: Value" lines for all non-empty fields
-- contentVector: embedding for `content`
-- original columns as additional string fields (sanitized)
+## Overview
+
+This console application ingests a CSV file containing auto theft data, generates embeddings using Azure OpenAI, and creates/uploads documents to an Azure AI Search index with vector search capabilities.
+
+## Features
+
+- **Automatic embedding dimension detection** - adapts to different embedding models
+- **Dynamic CSV schema handling** - reads/sanitizes headers for Azure AI Search
+- **Batch processing** - efficiently processes large files in configurable batches
+- **Retry logic** - handles transient API errors with exponential backoff
+- **Progress reporting** - shows upload progress and status
+- **Flexible configuration** - supports both `appsettings.json` (local dev) and environment variables
 
 ## Prerequisites
-- .NET 8 SDK
-- Azure OpenAI deployment (embeddings)
-- Azure AI Search service (admin key)
 
-## Environment variables
-Export these before running:
+- [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)
+- Azure OpenAI resource with an embeddings deployment (e.g., `text-embedding-ada-002`)
+- Azure AI Search service (admin access required)
+- CSV file with headers in the first row
 
-- AZURE_OPENAI_ENDPOINT: your Azure OpenAI endpoint, e.g. https://my-openai-resource.openai.azure.com/
-- AZURE_OPENAI_API_KEY: admin key for the Azure OpenAI resource
-- AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT: embedding deployment name (e.g., text-embedding-3-large or your custom deployment name)
-- AZURE_SEARCH_ENDPOINT: your Azure AI Search endpoint, e.g. https://my-search.search.windows.net
-- AZURE_SEARCH_ADMIN_KEY: admin key for the Search service
-- AZURE_SEARCH_INDEX: index name to create/use (default: autotheft-index)
-- CSV_PATH: path to csv (default: marc_exportcsv.csv)
-- BATCH_SIZE: batch size for embedding/indexing (default: 16)
-- MAX_ROWS: optional limit on number of rows to ingest
-- MAX_CONTENT_CHARS: optional max characters to send to embedding API per row (default: 12000)
+## Configuration
 
-Example (zsh):
+### appsettings.json (Recommended for local development)
 
-```bash
-export AZURE_OPENAI_ENDPOINT="https://<your-openai>.openai.azure.com"
-export AZURE_OPENAI_API_KEY="{{AZURE_OPENAI_API_KEY}}"
-export AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT="text-embedding-3-large"
-export AZURE_SEARCH_ENDPOINT="https://<your-search>.search.windows.net"
-export AZURE_SEARCH_ADMIN_KEY="{{AZURE_SEARCH_ADMIN_KEY}}"
-export AZURE_SEARCH_INDEX="autotheft-index"
-export CSV_PATH="marc_exportcsv.csv"
-export BATCH_SIZE=16
+**Required:**  
+Create an `appsettings.json` file in the project root.  
+Example (do **not** commit real secrets):
+
+```json
+{
+  "AzureOpenAI": {
+    "Endpoint": "https://your-openai-resource.cognitiveservices.azure.com",
+    "ApiKey": "your-api-key-here",
+    "ApiVersion": "2023-05-15",
+    "EmbeddingsDeployment": "text-embedding-ada-002"
+  },
+  "AzureSearch": {
+    "Endpoint": "https://your-search-service.search.windows.net",
+    "AdminKey": "your-admin-key-here",
+    "IndexName": "autotheft-index"
+  },
+  "Ingest": {
+    "CsvPath": "marc_exportcsv.csv",
+    "BatchSize": 16,
+    "MaxRows": 0,
+    "MaxContentChars": 12000
+  }
+}
 ```
 
-Note: Replace {{AZURE_OPENAI_API_KEY}} and {{AZURE_SEARCH_ADMIN_KEY}} with local environment variables or secret manager references; avoid pasting actual keys in shell history.
+Your `appsettings.json` must contain valid values for your Azure resources.  
+**This file is .gitignored and must be shared securely between collaborators.**
 
-## Build and run
+For additional security, create an `appsettings.local.json` file (also .gitignored) to override sensitive values for your own environment.
 
-```bash
-# restore and build
-dotnet build -c Release
+### Environment Variables (Alternative)
 
-# run
-dotnet run -c Release
+You may instead set the following environment variables:
+
+- `AZURE_OPENAI_ENDPOINT`
+- `AZURE_OPENAI_API_KEY`
+- `AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT`
+- `AZURE_OPENAI_API_VERSION`
+- `AZURE_SEARCH_ENDPOINT`
+- `AZURE_SEARCH_ADMIN_KEY`
+- `AZURE_SEARCH_INDEX_NAME`
+- `INGEST_CSV_PATH`
+- `INGEST_BATCH_SIZE`
+- `INGEST_MAX_ROWS`
+- `INGEST_MAX_CONTENT_CHARS`
+
+## Running the Application
+
+**Basic usage:**  (ingest CSV into Azure AI Search)
+
+```sh
+dotnet run --configuration Release
 ```
 
-The app will:
-1. Detect the embedding vector dimensions automatically by calling the embedding deployment.
-2. Create the Azure AI Search index if it does not exist (HNSW vector search profile included).
-3. Stream your CSV, batch embedding requests, then upload documents in batches.
+Configuration is loaded from either `appsettings.json` or the environment, as described above.
+
+## Generating the Report
+
+To generate the theft recovery report:
+
+```sh
+dotnet run -- -report
+```
+
+This will run the report generator, using the configured CSV input, and output the results to the console or a file as implemented.
 
 ## Notes
-- Field names are sanitized to meet Azure AI Search requirements; original column values are stored under these sanitized names and are filterable.
-- If you need to recreate the index with a different schema, delete it in the Azure portal or with CLI/SDK, then re-run.
-- For very large CSVs, consider reducing BATCH_SIZE or setting MAX_ROWS for a trial run first.
-- Distance metric defaults for HNSW; adjust algorithm settings in Program.cs if you need custom parameters.
+
+- Ensure all required Azure resources are set up before running.
+- Do not commit `appsettings.json`—this file is included in `.gitignore`.
+- For collaboration, share configuration files securely.
+- For development, test with sample CSV data before using real data/keys.
+
+## License
+
+[MIT](LICENSE) (or specify your preferred license here)
