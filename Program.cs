@@ -188,14 +188,14 @@ internal class Program
         while (await csv.ReadAsync())
         {
             totalThefts++;
-            string city = theftCityIdx >= 0 ? csv.GetField(theftCityIdx) : "";
-            string area = theftAreaIdx >= 0 ? csv.GetField(theftAreaIdx) : "";
-            string state = theftStateIdx >= 0 ? csv.GetField(theftStateIdx) : "";
-            string make = makeIdx >= 0 ? csv.GetField(makeIdx) : "";
-            string model = modelIdx >= 0 ? csv.GetField(modelIdx) : "";
-            string year = yearIdx >= 0 ? csv.GetField(yearIdx) : "";
-            string color = colorIdx >= 0 ? csv.GetField(colorIdx) : "";
-            string vin = vinIdx >= 0 ? csv.GetField(vinIdx) : "";
+            string city = theftCityIdx >= 0 ? csv.GetField(theftCityIdx) ?? "" : "";
+            string area = theftAreaIdx >= 0 ? csv.GetField(theftAreaIdx) ?? "" : "";
+            string state = theftStateIdx >= 0 ? csv.GetField(theftStateIdx) ?? "" : "";
+            string make = makeIdx >= 0 ? csv.GetField(makeIdx) ?? "" : "";
+            string model = modelIdx >= 0 ? csv.GetField(modelIdx) ?? "" : "";
+            string year = yearIdx >= 0 ? csv.GetField(yearIdx) ?? "" : "";
+            string color = colorIdx >= 0 ? csv.GetField(colorIdx) ?? "" : "";
+            string vin = vinIdx >= 0 ? csv.GetField(vinIdx) ?? "" : "";
             string keyLocation = !string.IsNullOrWhiteSpace(area) ? area : (!string.IsNullOrWhiteSpace(city) ? city : state);
 
             if (string.IsNullOrWhiteSpace(keyLocation)) keyLocation = "Unknown";
@@ -570,14 +570,28 @@ internal class Program
             fields.Add(new SimpleField(f, SearchFieldDataType.String) { IsFilterable = true, IsSortable = false, IsFacetable = false });
         }
 
-        var index = new SearchIndex(indexName)
+        var index = new SearchIndex(indexName!)
         {
-            Fields = fields,
+            Fields = fields!,
             VectorSearch = new VectorSearch
             {
                 // Default HNSW algorithm and profile
                 Algorithms = { new HnswAlgorithmConfiguration("hnsw-default") },
                 Profiles = { new VectorSearchProfile("myHnswProfile", "hnsw-default") }
+            },
+            SemanticSearch = new SemanticSearch
+            {
+                Configurations =
+                {
+                    new SemanticConfiguration(
+                        name: "default",
+                        prioritizedFields: new SemanticPrioritizedFields
+                        {
+                            TitleField = new Azure.Search.Documents.Indexes.Models.SemanticField("content")!,
+                            ContentFields = { new Azure.Search.Documents.Indexes.Models.SemanticField("content")! }
+                        }
+                    )
+                }
             }
         };
 

@@ -146,3 +146,18 @@ internal sealed class AppSettings
         return string.IsNullOrWhiteSpace(flat) ? fallback : flat;
     }
 }
+
+public class SemanticField
+{
+    public string FieldName { get; set; }
+    public SemanticField(string fieldName)
+    {
+        FieldName = fieldName;
+    }
+}
+
+public class PrioritizedFields
+{
+    public SemanticField TitleField { get; set; }
+    public List<SemanticField> ContentFields { get; } = new List<SemanticField>();
+}
