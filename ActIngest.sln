@@ -1,0 +1,24 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.5.2.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ActIngest", "ActIngest.csproj", "{725AB7F3-FC10-9785-8AB4-BC44170B33A5}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{725AB7F3-FC10-9785-8AB4-BC44170B33A5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{725AB7F3-FC10-9785-8AB4-BC44170B33A5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{725AB7F3-FC10-9785-8AB4-BC44170B33A5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{725AB7F3-FC10-9785-8AB4-BC44170B33A5}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {0ABB7E88-A263-4774-B722-37EA05D1233B}
+	EndGlobalSection
+EndGlobal

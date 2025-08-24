@@ -1,0 +1,22 @@
+# Build artifacts
+bin/
+obj/
+
+# User-specific
+.vscode/
+.idea/
+*.user
+*.suo
+
+# macOS
+.DS_Store
+
+# Dotnet
+*.deps.json
+*.dll
+*.exe
+*.pdb
+*.cache
+
+# Logs
+*.log
