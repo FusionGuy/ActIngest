@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Net;
 using Azure;
+using ClosedXML.Excel;
 using Azure.Search.Documents;
 using Azure.Search.Documents.Indexes;
 using Azure.Search.Documents.Indexes.Models;
@@ -20,21 +22,34 @@ internal class Program
     /// and streams batch ingestion w/ embedding calls.
     /// Returns exit code.
     /// </summary>
-    /// <param name="args">Command-line arguments (not used)</param>
+    /// <param name="args">Command-line arguments</param>
     /// <returns>Exit code: 0 for success, 1 for error</returns>
     private static async Task<int> Main(string[] args)
     {
         try
         {
-            // Load configuration from environment variables.
+            // Parse command-line overrides first so they can supersede env/appsettings defaults.
+            ParseCommandLine(args, out int? cliBatchSize, out int? cliRowsPerDoc, out int? cliMaxRows, out string? cliCsvPath, out bool reportMode);
+
+            // Load configuration from environment variables and optional JSON.
             var settings = AppSettings.FromEnvironment();
 
-            // Check for '-report' command-line argument
-            if (args.Any(a => a.Equals("-report", StringComparison.OrdinalIgnoreCase)))
+            // Apply command-line overrides (if provided)
+            settings.ApplyOverrides(cliCsvPath, cliBatchSize, cliRowsPerDoc, cliMaxRows);
+
+            // Validate existence of required CSV source file after overrides are applied.
+            if (!File.Exists(settings.CsvPath))
+            {
+                throw new FileNotFoundException($"CSV_PATH '{settings.CsvPath}' does not exist.");
+            }
+
+            // Handle optional report mode
+            if (reportMode)
             {
                 await GenerateTheftRecoveryReport(settings.CsvPath);
                 return 0;
             }
+
             settings.PrintSummary();
 
             // Initialize clients
@@ -58,16 +73,55 @@ internal class Program
             // Create the Azure AI Search index if it does not exist.
             await EnsureIndexAsync(indexClient, settings.IndexName, sanitizedMap.Values.ToList(), embeddingDimensions);
 
-            // Ingest rows in batches: read CSV streaming, create content text, embed, and upload
+            // Ingest rows in batches: read CSV streaming, aggregate rows into group documents, embed, and upload
             // Parameters for batching ingest.
             int batchSize = settings.BatchSize;
             int maxRows = settings.MaxRows ?? int.MaxValue;
-            Console.WriteLine($"Starting ingestion in batches of {batchSize}{(settings.MaxRows.HasValue ? $", max rows: {settings.MaxRows}" : string.Empty)}...");
+            int rowsPerDoc = settings.RowsPerDocument;
+            Console.WriteLine($"Starting ingestion in batches of {batchSize} documents; aggregating {rowsPerDoc} rows per document{(settings.MaxRows.HasValue ? $", max rows: {settings.MaxRows}" : string.Empty)}...");
 
             var embeddingInputs = new List<string>(batchSize);
             var pendingDocs = new List<SearchDocument>(batchSize);
             int rowNumber = 0;
             int totalUploaded = 0;
+
+            // Grouping state
+            var currentGroupLines = new List<string>(rowsPerDoc);
+            var currentGroupRows = new List<Dictionary<string, string?>>(rowsPerDoc);
+            int currentGroupStartRow = 0;
+            int currentGroupIndex = 0;
+
+            void FinalizeGroupAndQueue()
+            {
+                if (currentGroupLines.Count == 0)
+                    return;
+
+                string fileName = Path.GetFileNameWithoutExtension(settings.CsvPath);
+                string id = $"{fileName}-g{currentGroupIndex}";
+
+                string content = string.Join('\n', currentGroupLines).Trim();
+                var doc = new SearchDocument
+                {
+                    ["id"] = id,
+                    ["content"] = content,
+                    ["source"] = Path.GetFullPath(settings.CsvPath),
+                    ["groupIndex"] = currentGroupIndex,
+                    ["rowStart"] = currentGroupStartRow,
+                    ["rowEnd"] = rowNumber,
+                    ["documentRowCount"] = currentGroupLines.Count,
+                    ["rowNumber"] = currentGroupStartRow, // legacy compatibility
+                    ["rows_json"] = System.Text.Json.JsonSerializer.Serialize(currentGroupRows)
+                };
+
+                embeddingInputs.Add(TruncateForEmbedding(content, settings.MaxContentChars));
+                pendingDocs.Add(doc);
+
+                // Reset group
+                currentGroupLines.Clear();
+                currentGroupRows.Clear();
+                currentGroupStartRow = 0;
+                currentGroupIndex++;
+            }
 
             // Main CSV ingestion loop: read, preprocess, batch for embedding/upload
             using (var reader = new StreamReader(settings.CsvPath))
@@ -81,42 +135,37 @@ internal class Program
                     if (rowNumber >= maxRows) break;
                     rowNumber++;
 
-                    // Build content and document
-                    var contentBuilder = new StringBuilder();
-                    var doc = new SearchDocument();
+                    if (currentGroupLines.Count == 0)
+                    {
+                        currentGroupStartRow = rowNumber;
+                    }
 
-                    // Populate document fields and build concatenated content for embedding.
+                    // Build a concise, searchable line for this row
+                    var rowContent = new StringBuilder();
+                    var rowDict = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                     foreach (var original in headers)
                     {
                         var value = csv.GetField(original);
-                        var sanitized = sanitizedMap[original];
-                        doc[sanitized] = value ?? string.Empty;
+                        rowDict[original] = value;
                         if (!string.IsNullOrWhiteSpace(value))
                         {
-                            contentBuilder.Append(original).Append(": ").Append(value).Append('\n');
+                            rowContent.Append(original).Append(": ").Append(value).Append('\n');
                         }
                     }
-
-                    string content = contentBuilder.ToString().Trim();
-                    if (string.IsNullOrEmpty(content))
+                    string rowText = rowContent.ToString().TrimEnd();
+                    if (!string.IsNullOrEmpty(rowText))
                     {
-                        // skip empty rows
-                        continue;
+                        currentGroupLines.Add(rowText);
+                        currentGroupRows.Add(rowDict);
                     }
 
-                    // Create a stable id based on file name and row number
-                    string fileName = Path.GetFileNameWithoutExtension(settings.CsvPath);
-                    string id = $"{fileName}-{rowNumber}";
-                    doc["id"] = id;
-                    doc["content"] = content;
-                    doc["source"] = Path.GetFullPath(settings.CsvPath);
-                    doc["rowNumber"] = rowNumber;
+                    // If we reached the configured rows-per-document, finalize this group
+                    if (currentGroupLines.Count >= rowsPerDoc)
+                    {
+                        FinalizeGroupAndQueue();
+                    }
 
-                    // Collect content for embedding and the constructed SearchDocument for batch
-                    embeddingInputs.Add(TruncateForEmbedding(content, settings.MaxContentChars));
-                    pendingDocs.Add(doc);
-
-                    // Upload batch if ready
+                    // If we have enough documents queued for an upload, flush
                     if (embeddingInputs.Count >= batchSize)
                     {
                         totalUploaded += await EmbedAndUploadBatchAsync(http, searchClient, settings, embeddingInputs, pendingDocs);
@@ -127,7 +176,11 @@ internal class Program
                 }
             }
 
-            // Final partial batch
+            // Finalize any partial group and flush remaining batch
+            if (currentGroupLines.Count > 0)
+            {
+                FinalizeGroupAndQueue();
+            }
             if (embeddingInputs.Count > 0)
             {
                 int uploaded = await EmbedAndUploadBatchAsync(http, searchClient, settings, embeddingInputs, pendingDocs);
@@ -142,6 +195,56 @@ internal class Program
             Console.Error.WriteLine("ERROR: " + ex.Message);
             Console.Error.WriteLine(ex);
             return 1;
+        }
+    }
+
+    /// <summary>
+    /// Parses supported command-line options, leaving all other args untouched.
+    /// Supported options:
+    ///   --batch-size | -b <int>
+    ///   --rows-per-document | -rpd <int>
+    ///   --max-rows | -m <int>
+    ///   --csv-path | -csv <path>
+    ///   -report
+    /// </summary>
+    private static void ParseCommandLine(string[] args, out int? batchSize, out int? rowsPerDoc, out int? maxRows, out string? csvPath, out bool report)
+    {
+        batchSize = null;
+        rowsPerDoc = null;
+        maxRows = null;
+        csvPath = null;
+        report = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            if (a.Equals("-report", StringComparison.OrdinalIgnoreCase))
+            {
+                report = true;
+            }
+            else if (a.Equals("--batch-size", StringComparison.OrdinalIgnoreCase) || a.Equals("-b", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException("--batch-size requires a value");
+                if (!int.TryParse(args[++i], out var v) || v <= 0) throw new ArgumentException("--batch-size must be a positive integer");
+                batchSize = v;
+            }
+            else if (a.Equals("--rows-per-document", StringComparison.OrdinalIgnoreCase) || a.Equals("-rpd", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException("--rows-per-document requires a value");
+                if (!int.TryParse(args[++i], out var v) || v <= 0) throw new ArgumentException("--rows-per-document must be a positive integer");
+                rowsPerDoc = v;
+            }
+            else if (a.Equals("--max-rows", StringComparison.OrdinalIgnoreCase) || a.Equals("-m", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException("--max-rows requires a value");
+                if (!int.TryParse(args[++i], out var v)) throw new ArgumentException("--max-rows must be an integer");
+                maxRows = v;
+            }
+            else if (a.Equals("--csv-path", StringComparison.OrdinalIgnoreCase) || a.Equals("-csv", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length) throw new ArgumentException("--csv-path requires a value");
+                csvPath = args[++i];
+            }
         }
     }
 
@@ -205,8 +308,7 @@ internal class Program
             if (theftDateIdx >= 0)
             {
                 var theftDateStr = csv.GetField(theftDateIdx);
-                if (!string.IsNullOrWhiteSpace(theftDateStr) &&
-                    DateTime.TryParse(theftDateStr, out var theftDate))
+                if (!string.IsNullOrWhiteSpace(theftDateStr) && DateTime.TryParse(theftDateStr, out var theftDate))
                 {
                     theftYear = theftDate.Year;
                 }
@@ -244,27 +346,32 @@ internal class Program
 
         // Output markdown grid report to StringBuilder
         sb.AppendLine("# Vehicle Theft and Recovery Statistics Report\n");
-        sb.AppendLine("| Location               | State      | Total Thefts | % Recovered | Most Stolen Make/Model | Recovery Rate |");
+        sb.AppendLine("| Location               | State      | Total Thefts | Most Stolen Make/Model | Recovery Rate |");
         sb.AppendLine("|------------------------|------------|--------------|-------------|------------------------|---------------|");
+
         // Find most recent year in any location
         int maxYear = locationYearThefts.Values.SelectMany(d => d.Keys).DefaultIfEmpty().Max();
         int nextYear = maxYear > 0 ? maxYear + 1 : DateTime.UtcNow.Year + 1;
 
-        foreach (var (location, stats) in cityStats.OrderByDescending(kv => kv.Value.thefts).Take(25))
+        var topLocations = cityStats.OrderByDescending(kv => kv.Value.thefts).Take(25).ToList();
+
+        foreach (var (location, stats) in topLocations)
         {
-            var mostStolen = stats.carModelCounts.OrderByDescending(c => c.Value).FirstOrDefault();
             var percentRecovered = stats.thefts > 0 ? (stats.recoveries * 100.0 / stats.thefts) : 0;
             var firstState = stats.Item4.FirstOrDefault().state ?? "";
+            var mostStolenKey = stats.carModelCounts.Count > 0
+                ? stats.carModelCounts.OrderByDescending(c => c.Value).First().Key
+                : "N/A";
 
             // Projected thefts calculation for next year removed per user request.
 
-            sb.AppendLine($"| {location,-22} | {firstState,-10} | {stats.thefts,12} | {percentRecovered,11:N1}% | {mostStolen.Key ?? "N/A",-22} | {percentRecovered,11:N1}% |");
+            sb.AppendLine($"| {location,-22} | {firstState,-10} | {stats.thefts,12} | {mostStolenKey,-22} | {percentRecovered,11:N1}% |");
         }
 
         sb.AppendLine("\n## Per-Location Vehicle Details (sampled, max 10 per location):\n");
         sb.AppendLine("| Location | State | VIN | Make | Model | Year | Color | Recovered |");
         sb.AppendLine("|----------|-------|-----|------|-------|------|-------|-----------|");
-        foreach (var (location, stats) in cityStats.OrderByDescending(kv => kv.Value.thefts).Take(25))
+        foreach (var (location, stats) in topLocations)
         {
             foreach (var detail in stats.Item4.Take(10)) // Up to 10 samples per location
             {
@@ -284,12 +391,140 @@ internal class Program
         sb.AppendLine("- The per-location detail table includes VIN, color, year, and recovered status fields, for 10 representative vehicles per area.");
         sb.AppendLine("- This table can be used to answer complex LLM queries such as recovery rate in a location, most commonly stolen model per area, or trends if computed over time.");
 
-        // Write report to file in program root directory
-        var reportPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TheftRecoveryReport.md");
-        File.WriteAllText(reportPath, sb.ToString());
+        // Build HTML report
+        var sbHtml = new StringBuilder();
+        sbHtml.AppendLine("<!doctype html>");
+        sbHtml.AppendLine("<html><head><meta charset=\"utf-8\"><title>Vehicle Theft and Recovery Statistics Report</title>");
+        sbHtml.AppendLine("<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}h1{margin-top:0}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px}th{background:#f7f7f7;position:sticky;top:0;z-index:1}tr:nth-child(even){background:#fafafa}.note{color:#666;font-size:.9em}</style>");
+        sbHtml.AppendLine("</head><body>");
+        sbHtml.AppendLine($"<h1>Vehicle Theft and Recovery Statistics Report</h1>");
+        sbHtml.AppendLine($"<p class=\"note\">Generated on {DateTime.Now}</p>");
 
-        // Print report location
-        Console.WriteLine($"Report has been generated: {reportPath}");
+        // Summary table
+        sbHtml.AppendLine("<h2>Top Locations</h2>");
+        sbHtml.AppendLine("<table><thead><tr><th>Location</th><th>State</th><th>Total Thefts</th><th>Most Stolen Make/Model</th><th>Recovery Rate</th></tr></thead><tbody>");
+        foreach (var (location, stats) in topLocations)
+        {
+            var percentRecovered = stats.thefts > 0 ? (stats.recoveries * 100.0 / stats.thefts) : 0;
+            var firstState = stats.Item4.FirstOrDefault().state ?? "";
+            var mostStolenKey = stats.carModelCounts.Count > 0
+                ? stats.carModelCounts.OrderByDescending(c => c.Value).First().Key
+                : "N/A";
+            sbHtml.Append("<tr>")
+                  .Append($"<td>{WebUtility.HtmlEncode(location)}</td>")
+                  .Append($"<td>{WebUtility.HtmlEncode(firstState)}</td>")
+                  .Append($"<td>{stats.thefts}</td>")
+                  .Append($"<td>{WebUtility.HtmlEncode(mostStolenKey)}</td>")
+                  .Append($"<td>{percentRecovered:N1}%</td>")
+                  .Append("</tr>");
+        }
+        sbHtml.AppendLine("</tbody></table>");
+
+        // Details table (sampled)
+        sbHtml.AppendLine("<h2>Per-Location Vehicle Details (sampled, max 10 per location)</h2>");
+        sbHtml.AppendLine("<table><thead><tr><th>Location</th><th>State</th><th>VIN</th><th>Make</th><th>Model</th><th>Year</th><th>Color</th><th>Recovered</th></tr></thead><tbody>");
+        foreach (var (location, stats) in topLocations)
+        {
+            foreach (var detail in stats.Item4.Take(10))
+            {
+                sbHtml.Append("<tr>")
+                      .Append($"<td>{WebUtility.HtmlEncode(location)}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.state ?? "")}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.vin ?? "")}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.make ?? "")}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.model ?? "")}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.year ?? "")}</td>")
+                      .Append($"<td>{WebUtility.HtmlEncode(detail.color ?? "")}</td>")
+                      .Append($"<td>{(detail.recovered ? "Yes" : "No")}</td>")
+                      .Append("</tr>");
+            }
+        }
+        sbHtml.AppendLine("</tbody></table>");
+        sbHtml.AppendLine("</body></html>");
+
+        // Build Excel report
+        using var wb = new XLWorkbook();
+        var wsSummary = wb.Worksheets.Add("Summary");
+        int row = 1;
+        wsSummary.Cell(row, 1).Value = "Location";
+        wsSummary.Cell(row, 2).Value = "State";
+        wsSummary.Cell(row, 3).Value = "Total Thefts";
+        wsSummary.Cell(row, 4).Value = "Most Stolen Make/Model";
+        wsSummary.Cell(row, 5).Value = "Recovery Rate";
+        wsSummary.Range(row, 1, row, 5).Style.Font.Bold = true;
+        row++;
+        foreach (var (location, stats) in topLocations)
+        {
+            var fracRecovered = stats.thefts > 0 ? (stats.recoveries / (double)stats.thefts) : 0.0;
+            var firstState = stats.Item4.FirstOrDefault().state ?? "";
+            var mostStolenKey = stats.carModelCounts.Count > 0
+                ? stats.carModelCounts.OrderByDescending(c => c.Value).First().Key
+                : "N/A";
+            wsSummary.Cell(row, 1).Value = location;
+            wsSummary.Cell(row, 2).Value = firstState;
+            wsSummary.Cell(row, 3).Value = stats.thefts;
+            wsSummary.Cell(row, 4).Value = mostStolenKey;
+            wsSummary.Cell(row, 5).Value = fracRecovered;
+            wsSummary.Cell(row, 5).Style.NumberFormat.Format = "0.0%";
+            row++;
+        }
+        wsSummary.Columns().AdjustToContents();
+        wsSummary.SheetView.FreezeRows(1);
+        var summaryUsed = wsSummary.RangeUsed();
+        if (summaryUsed is not null)
+        {
+            summaryUsed.SetAutoFilter();
+        }
+
+        var wsDetails = wb.Worksheets.Add("Details");
+        int drow = 1;
+        wsDetails.Cell(drow, 1).Value = "Location";
+        wsDetails.Cell(drow, 2).Value = "State";
+        wsDetails.Cell(drow, 3).Value = "VIN";
+        wsDetails.Cell(drow, 4).Value = "Make";
+        wsDetails.Cell(drow, 5).Value = "Model";
+        wsDetails.Cell(drow, 6).Value = "Year";
+        wsDetails.Cell(drow, 7).Value = "Color";
+        wsDetails.Cell(drow, 8).Value = "Recovered";
+        wsDetails.Range(drow, 1, drow, 8).Style.Font.Bold = true;
+        drow++;
+        foreach (var (location, stats) in topLocations)
+        {
+            foreach (var detail in stats.Item4.Take(10))
+            {
+                wsDetails.Cell(drow, 1).Value = location;
+                wsDetails.Cell(drow, 2).Value = detail.state ?? "";
+                wsDetails.Cell(drow, 3).Value = detail.vin ?? "";
+                wsDetails.Cell(drow, 4).Value = detail.make ?? "";
+                wsDetails.Cell(drow, 5).Value = detail.model ?? "";
+                wsDetails.Cell(drow, 6).Value = detail.year ?? "";
+                wsDetails.Cell(drow, 7).Value = detail.color ?? "";
+                wsDetails.Cell(drow, 8).Value = detail.recovered ? "Yes" : "No";
+                drow++;
+            }
+        }
+        wsDetails.Columns().AdjustToContents();
+        wsDetails.SheetView.FreezeRows(1);
+        var detailsUsed = wsDetails.RangeUsed();
+        if (detailsUsed is not null)
+        {
+            detailsUsed.SetAutoFilter();
+        }
+
+        // Write reports to files in the current working directory (where the command is executed)
+        var cwd = Directory.GetCurrentDirectory();
+        var mdPath = Path.Combine(cwd, "TheftRecoveryReport.md");
+        File.WriteAllText(mdPath, sb.ToString());
+        var htmlPath = Path.Combine(cwd, "TheftRecoveryReport.html");
+        File.WriteAllText(htmlPath, sbHtml.ToString());
+        var xlsxPath = Path.Combine(cwd, "TheftRecoveryReport.xlsx");
+        wb.SaveAs(xlsxPath);
+
+        // Print report locations
+        Console.WriteLine("Reports have been generated:");
+        Console.WriteLine($"  - {mdPath}");
+        Console.WriteLine($"  - {htmlPath}");
+        Console.WriteLine($"  - {xlsxPath}");
     }
 
     /// <summary>
@@ -502,17 +737,10 @@ internal class Program
     /// <param name="vectorDimensions">Dimensions for embedding vector field</param>
     private static async Task EnsureIndexAsync(SearchIndexClient indexClient, string indexName, List<string> sanitizedFieldNames, int vectorDimensions)
     {
-        bool exists = await IndexExistsAsync(indexClient, indexName);
-        if (!exists)
-        {
-            Console.WriteLine($"Creating index '{indexName}'...");
-            var index = BuildIndex(indexName, sanitizedFieldNames, vectorDimensions);
-            await indexClient.CreateOrUpdateIndexAsync(index);
-        }
-        else
-        {
-            Console.WriteLine($"Index '{indexName}' already exists. Skipping creation.");
-        }
+        // Always create or update to ensure schema changes are applied.
+        Console.WriteLine($"Ensuring index '{indexName}' (create or update)...");
+        var index = BuildIndex(indexName, sanitizedFieldNames, vectorDimensions);
+        await indexClient.CreateOrUpdateIndexAsync(index);
     }
 
     /// <summary>
@@ -548,7 +776,15 @@ internal class Program
             new SimpleField("id", SearchFieldDataType.String) { IsKey = true, IsFilterable = true },
             new SearchableField("content") { IsFilterable = false, IsSortable = false, IsFacetable = false, AnalyzerName = LexicalAnalyzerName.EnLucene },
             new SimpleField("source", SearchFieldDataType.String) { IsFilterable = true, IsSortable = false, IsFacetable = false },
+            // Legacy single-row indicator (now set to group start row)
             new SimpleField("rowNumber", SearchFieldDataType.Int32) { IsFilterable = true, IsSortable = true, IsFacetable = false },
+            // Grouping metadata
+            new SimpleField("groupIndex", SearchFieldDataType.Int32) { IsFilterable = true, IsSortable = true, IsFacetable = false },
+            new SimpleField("rowStart", SearchFieldDataType.Int32) { IsFilterable = true, IsSortable = true, IsFacetable = false },
+            new SimpleField("rowEnd", SearchFieldDataType.Int32) { IsFilterable = true, IsSortable = true, IsFacetable = false },
+            new SimpleField("documentRowCount", SearchFieldDataType.Int32) { IsFilterable = true, IsSortable = true, IsFacetable = false },
+            // Raw rows JSON for retrieval (not searchable)
+            new SimpleField("rows_json", SearchFieldDataType.String) { IsFilterable = false, IsSortable = false, IsFacetable = false },
             new SearchField("contentVector", SearchFieldDataType.Collection(SearchFieldDataType.Single))
             {
                 VectorSearchDimensions = vectorDimensions,
@@ -563,6 +799,11 @@ internal class Program
                 f.Equals("content", StringComparison.OrdinalIgnoreCase) ||
                 f.Equals("source", StringComparison.OrdinalIgnoreCase) ||
                 f.Equals("rowNumber", StringComparison.OrdinalIgnoreCase) ||
+                f.Equals("groupIndex", StringComparison.OrdinalIgnoreCase) ||
+                f.Equals("rowStart", StringComparison.OrdinalIgnoreCase) ||
+                f.Equals("rowEnd", StringComparison.OrdinalIgnoreCase) ||
+                f.Equals("documentRowCount", StringComparison.OrdinalIgnoreCase) ||
+                f.Equals("rows_json", StringComparison.OrdinalIgnoreCase) ||
                 f.Equals("contentVector", StringComparison.OrdinalIgnoreCase))
             {
                 continue;

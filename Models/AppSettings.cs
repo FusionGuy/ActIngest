@@ -52,63 +52,94 @@ internal sealed class AppSettings
     /// </summary>
     public int? MaxRows { get; private set; }
     /// <summary>
-    /// Maximum allowed characters per row for embedding request (safety cap).
+    /// Maximum allowed characters per document content used for embedding (safety cap).
     /// </summary>
     public int MaxContentChars { get; private set; } = 12000; // crude safety cap for embedding input
+    /// <summary>
+    /// Number of CSV rows to aggregate into a single Azure Search document.
+    /// </summary>
+    public int RowsPerDocument { get; private set; } = 1000;
 
     /// <summary>
     /// Loads AppSettings from environment variables,
     /// throwing error on missing required values, provides defaults for optional.
     /// </summary>
     /// <returns>Populated AppSettings object</returns>
-    public static AppSettings FromEnvironment()
+public static AppSettings FromEnvironment()
+{
+    // Load configuration from optional JSON files and environment variables.
+    var cfg = new ConfigurationBuilder()
+        .SetBasePath(Directory.GetCurrentDirectory())
+        .AddJsonFile("appsettings.json", optional: true)
+        .AddJsonFile("appsettings.local.json", optional: true)
+        .AddEnvironmentVariables()
+        .Build();
+
+    var s = new AppSettings
     {
-        // Load configuration from optional JSON files and environment variables.
-        var cfg = new ConfigurationBuilder()
-            .SetBasePath(Directory.GetCurrentDirectory())
-            .AddJsonFile("appsettings.json", optional: true)
-            .AddJsonFile("appsettings.local.json", optional: true)
-            .AddEnvironmentVariables()
-            .Build();
+        AzureOpenAiEndpoint = GetRequired(cfg, "AZURE_OPENAI_ENDPOINT", "AzureOpenAI:Endpoint"),
+        AzureOpenAiApiKey = GetRequired(cfg, "AZURE_OPENAI_API_KEY", "AzureOpenAI:ApiKey"),
+        EmbeddingDeployment = GetRequired(cfg, "AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "AzureOpenAI:EmbeddingsDeployment"),
+        AzureSearchEndpoint = GetRequired(cfg, "AZURE_SEARCH_ENDPOINT", "AzureSearch:Endpoint"),
+        AzureSearchAdminKey = GetRequired(cfg, "AZURE_SEARCH_ADMIN_KEY", "AzureSearch:AdminKey"),
+        IndexName = GetOptional(cfg, "AZURE_SEARCH_INDEX", "autotheft-index", "AzureSearch:IndexName"),
+        CsvPath = GetOptional(cfg, "CSV_PATH", "marc_exportcsv.csv", "Ingest:CsvPath"),
+        BatchSize = int.TryParse(GetOptional(cfg, "BATCH_SIZE", string.Empty, "Ingest:BatchSize"), out var bs) && bs > 0 ? bs : 16,
+        MaxContentChars = int.TryParse(GetOptional(cfg, "MAX_CONTENT_CHARS", string.Empty, "Ingest:MaxContentChars"), out var mc) && mc > 0 ? mc : 12000,
+        MaxRows = int.TryParse(GetOptional(cfg, "MAX_ROWS", string.Empty, "Ingest:MaxRows"), out var mr) && mr > 0 ? mr : null,
+        AzureOpenAiApiVersion = GetOptional(cfg, "AZURE_OPENAI_API_VERSION", "2024-06-01", "AzureOpenAI:ApiVersion"),
+        RowsPerDocument = int.TryParse(GetOptional(cfg, "ROWS_PER_DOCUMENT", string.Empty, "Ingest:RowsPerDocument"), out var rpd) && rpd > 0 ? rpd : 500
+    };
 
-        var s = new AppSettings
-        {
-            AzureOpenAiEndpoint = GetRequired(cfg, "AZURE_OPENAI_ENDPOINT", "AzureOpenAI:Endpoint"),
-            AzureOpenAiApiKey = GetRequired(cfg, "AZURE_OPENAI_API_KEY", "AzureOpenAI:ApiKey"),
-            EmbeddingDeployment = GetRequired(cfg, "AZURE_OPENAI_EMBEDDINGS_DEPLOYMENT", "AzureOpenAI:EmbeddingsDeployment"),
-            AzureSearchEndpoint = GetRequired(cfg, "AZURE_SEARCH_ENDPOINT", "AzureSearch:Endpoint"),
-            AzureSearchAdminKey = GetRequired(cfg, "AZURE_SEARCH_ADMIN_KEY", "AzureSearch:AdminKey"),
-            IndexName = GetOptional(cfg, "AZURE_SEARCH_INDEX", "autotheft-index", "AzureSearch:IndexName"),
-            CsvPath = GetOptional(cfg, "CSV_PATH", "marc_exportcsv.csv", "Ingest:CsvPath"),
-            BatchSize = int.TryParse(GetOptional(cfg, "BATCH_SIZE", string.Empty, "Ingest:BatchSize"), out var bs) && bs > 0 ? bs : 16,
-            MaxContentChars = int.TryParse(GetOptional(cfg, "MAX_CONTENT_CHARS", string.Empty, "Ingest:MaxContentChars"), out var mc) && mc > 0 ? mc : 12000,
-            MaxRows = int.TryParse(GetOptional(cfg, "MAX_ROWS", string.Empty, "Ingest:MaxRows"), out var mr) && mr > 0 ? mr : null,
-            AzureOpenAiApiVersion = GetOptional(cfg, "AZURE_OPENAI_API_VERSION", "2024-06-01", "AzureOpenAI:ApiVersion")
-        };
+    // Defer CSV existence validation until after any command-line overrides are applied.
+    return s;
+}
 
-        // Validate existence of required CSV source file.
-        if (!File.Exists(s.CsvPath))
+    /// <summary>
+    /// Apply command-line overrides for selected ingestion parameters. Any null values are ignored.
+    /// </summary>
+    /// <param name="csvPath">Optional CSV path to override</param>
+    /// <param name="batchSize">Optional batch size (>0)</param>
+    /// <param name="rowsPerDocument">Optional rows per document (>0)</param>
+    /// <param name="maxRows">Optional max rows (<=0 or null means no limit)</param>
+    public void ApplyOverrides(string? csvPath, int? batchSize, int? rowsPerDocument, int? maxRows)
+    {
+        if (!string.IsNullOrWhiteSpace(csvPath))
         {
-            throw new FileNotFoundException($"CSV_PATH '{s.CsvPath}' does not exist.");
+            CsvPath = csvPath!;
         }
-        return s;
+        if (batchSize.HasValue)
+        {
+            if (batchSize.Value <= 0) throw new ArgumentOutOfRangeException(nameof(batchSize), "Batch size must be > 0.");
+            BatchSize = batchSize.Value;
+        }
+        if (rowsPerDocument.HasValue)
+        {
+            if (rowsPerDocument.Value <= 0) throw new ArgumentOutOfRangeException(nameof(rowsPerDocument), "Rows per document must be > 0.");
+            RowsPerDocument = rowsPerDocument.Value;
+        }
+        if (maxRows.HasValue)
+        {
+            MaxRows = maxRows.Value > 0 ? maxRows.Value : null;
+        }
     }
 
     /// <summary>
     /// Prints a summary of loaded configuration to the console.
     /// </summary>
-    public void PrintSummary()
-    {
-        Console.WriteLine("Configuration:");
-        Console.WriteLine($"  CSV_PATH                 = {CsvPath}");
-        Console.WriteLine($"  AZURE_SEARCH_ENDPOINT    = {AzureSearchEndpoint}");
-        Console.WriteLine($"  AZURE_SEARCH_INDEX       = {IndexName}");
-        Console.WriteLine($"  AZURE_OPENAI_ENDPOINT    = {AzureOpenAiEndpoint}");
-        Console.WriteLine($"  EMBEDDINGS_DEPLOYMENT    = {EmbeddingDeployment}");
-        Console.WriteLine($"  OPENAI_API_VERSION       = {AzureOpenAiApiVersion}");
-        Console.WriteLine($"  BATCH_SIZE               = {BatchSize}");
-        if (MaxRows.HasValue) Console.WriteLine($"  MAX_ROWS                 = {MaxRows}");
-    }
+public void PrintSummary()
+{
+    Console.WriteLine("Configuration:");
+    Console.WriteLine($"  CSV_PATH                 = {CsvPath}");
+    Console.WriteLine($"  AZURE_SEARCH_ENDPOINT    = {AzureSearchEndpoint}");
+    Console.WriteLine($"  AZURE_SEARCH_INDEX       = {IndexName}");
+    Console.WriteLine($"  AZURE_OPENAI_ENDPOINT    = {AzureOpenAiEndpoint}");
+    Console.WriteLine($"  EMBEDDINGS_DEPLOYMENT    = {EmbeddingDeployment}");
+    Console.WriteLine($"  OPENAI_API_VERSION       = {AzureOpenAiApiVersion}");
+    Console.WriteLine($"  BATCH_SIZE               = {BatchSize}");
+    Console.WriteLine($"  ROWS_PER_DOCUMENT        = {RowsPerDocument}");
+    if (MaxRows.HasValue) Console.WriteLine($"  MAX_ROWS                 = {MaxRows}");
+}
 
     /// <summary>
     /// Gets a required environment variable, throwing error if missing/empty.
@@ -158,6 +189,6 @@ public class SemanticField
 
 public class PrioritizedFields
 {
-    public SemanticField TitleField { get; set; }
+    public SemanticField? TitleField { get; set; }
     public List<SemanticField> ContentFields { get; } = new List<SemanticField>();
 }

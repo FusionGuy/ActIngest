@@ -1,0 +1,9 @@
+flowchart TD
+    A(App Startup & Load Config) --> B[Read & Sanitize CSV Headers]
+    B --> C[Aggregate Rows Into Group Document]
+    C --> D[Generate Embeddings via Azure OpenAI]
+    D --> E{Semantic & Index Setup}
+    E --> E1[Create/Update Semantic Configuration]
+    E --> E2[Create/Update Search Index]
+    E2 --> F[Upload Documents to Azure AI Search]
+    F --> G{Optionally: Run Search Queries}
