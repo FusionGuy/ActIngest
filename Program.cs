@@ -511,13 +511,19 @@ internal class Program
             detailsUsed.SetAutoFilter();
         }
 
-        // Write reports to files in the current working directory (where the command is executed)
+        // Write reports to files in a 'reports' subdirectory under the current working directory.
+        // Ensure the directory exists.
         var cwd = Directory.GetCurrentDirectory();
-        var mdPath = Path.Combine(cwd, "TheftRecoveryReport.md");
+        var reportsDir = Path.Combine(cwd, "reports");
+        Directory.CreateDirectory(reportsDir);
+
+        var mdPath = Path.Combine(reportsDir, "TheftRecoveryReport.md");
         File.WriteAllText(mdPath, sb.ToString());
-        var htmlPath = Path.Combine(cwd, "TheftRecoveryReport.html");
+
+        var htmlPath = Path.Combine(reportsDir, "TheftRecoveryReport.html");
         File.WriteAllText(htmlPath, sbHtml.ToString());
-        var xlsxPath = Path.Combine(cwd, "TheftRecoveryReport.xlsx");
+
+        var xlsxPath = Path.Combine(reportsDir, "TheftRecoveryReport.xlsx");
         wb.SaveAs(xlsxPath);
 
         // Print report locations
