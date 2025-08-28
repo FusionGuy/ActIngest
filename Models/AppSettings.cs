@@ -39,9 +39,9 @@ internal sealed class AppSettings
     public string IndexName { get; private set; } = "autotheft-index";
 
     /// <summary>
-    /// Path to source CSV for ingestion.
+    /// Path to source JSON for ingestion.
     /// </summary>
-    public string CsvPath { get; private set; } = "marc_exportcsv.csv";
+    public string JsonPath { get; private set; } = "marc_export.json";
 
     /// <summary>
     /// Number of rows to batch per embedding/upload API call.
@@ -56,9 +56,9 @@ internal sealed class AppSettings
     /// </summary>
     public int MaxContentChars { get; private set; } = 12000; // crude safety cap for embedding input
     /// <summary>
-    /// Number of CSV rows to aggregate into a single Azure Search document.
+    /// Number of data rows to aggregate into a single Azure Search document.
     /// </summary>
-    public int RowsPerDocument { get; private set; } = 1000;
+    public int RowsPerDocument { get; private set; } = 100;
 
     /// <summary>
     /// Loads AppSettings from environment variables,
@@ -68,12 +68,38 @@ internal sealed class AppSettings
 public static AppSettings FromEnvironment()
 {
     // Load configuration from optional JSON files and environment variables.
-    var cfg = new ConfigurationBuilder()
-        .SetBasePath(Directory.GetCurrentDirectory())
-        .AddJsonFile("appsettings.json", optional: true)
-        .AddJsonFile("appsettings.local.json", optional: true)
-        .AddEnvironmentVariables()
-        .Build();
+    var basePath = Directory.GetCurrentDirectory();
+    string appSettingsPath = Path.Combine(basePath, "appsettings.json");
+    Console.WriteLine($"Loading configuration from: {basePath}");
+
+    // Print diagnostic if appsettings.json file exists
+    if (!File.Exists(appSettingsPath))
+    {
+        Console.WriteLine($"WARNING: appsettings.json not found at {appSettingsPath}. Configuration may not be loaded from file.");
+    }
+    else
+    {
+        Console.WriteLine($"appsettings.json found at {appSettingsPath}.");
+    }
+
+    var builder = new ConfigurationBuilder()
+        .SetBasePath(basePath)
+        .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
+        .AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: false)
+        .AddEnvironmentVariables();
+
+    var cfg = builder.Build();
+
+    // Print all config key/value pairs for diagnostics
+    Console.WriteLine("Configuration values loaded:");
+    foreach (var kv in cfg.AsEnumerable())
+    {
+        // Avoid printing secrets in full
+        var value = kv.Key.ToLowerInvariant().Contains("key") ? (kv.Value?.Length > 5 ? kv.Value.Substring(0, 5) + "..." : kv.Value) : kv.Value;
+        Console.WriteLine($"  {kv.Key} = {value}");
+    }
+    Console.WriteLine($"  AzureSearch:Endpoint (by key lookup) = {cfg["AzureSearch:Endpoint"]}");
+    Console.WriteLine($"  AzureSearch:AdminKey (by key lookup) = {cfg["AzureSearch:AdminKey"]?.Substring(0, Math.Min(10, cfg["AzureSearch:AdminKey"]?.Length ?? 0))}...");
 
     var s = new AppSettings
     {
@@ -83,7 +109,7 @@ public static AppSettings FromEnvironment()
         AzureSearchEndpoint = GetRequired(cfg, "AZURE_SEARCH_ENDPOINT", "AzureSearch:Endpoint"),
         AzureSearchAdminKey = GetRequired(cfg, "AZURE_SEARCH_ADMIN_KEY", "AzureSearch:AdminKey"),
         IndexName = GetOptional(cfg, "AZURE_SEARCH_INDEX", "autotheft-index", "AzureSearch:IndexName"),
-        CsvPath = GetOptional(cfg, "CSV_PATH", "marc_exportcsv.csv", "Ingest:CsvPath"),
+        JsonPath = GetOptional(cfg, "JSON_PATH", "marc_export.json", "Ingest:JsonPath"),
         BatchSize = int.TryParse(GetOptional(cfg, "BATCH_SIZE", string.Empty, "Ingest:BatchSize"), out var bs) && bs > 0 ? bs : 16,
         MaxContentChars = int.TryParse(GetOptional(cfg, "MAX_CONTENT_CHARS", string.Empty, "Ingest:MaxContentChars"), out var mc) && mc > 0 ? mc : 12000,
         MaxRows = int.TryParse(GetOptional(cfg, "MAX_ROWS", string.Empty, "Ingest:MaxRows"), out var mr) && mr > 0 ? mr : null,
@@ -98,15 +124,15 @@ public static AppSettings FromEnvironment()
     /// <summary>
     /// Apply command-line overrides for selected ingestion parameters. Any null values are ignored.
     /// </summary>
-    /// <param name="csvPath">Optional CSV path to override</param>
+    /// <param name="jsonPath">Optional JSON path to override</param>
     /// <param name="batchSize">Optional batch size (>0)</param>
     /// <param name="rowsPerDocument">Optional rows per document (>0)</param>
     /// <param name="maxRows">Optional max rows (<=0 or null means no limit)</param>
-    public void ApplyOverrides(string? csvPath, int? batchSize, int? rowsPerDocument, int? maxRows)
+    public void ApplyOverrides(string? jsonPath, int? batchSize, int? rowsPerDocument, int? maxRows)
     {
-        if (!string.IsNullOrWhiteSpace(csvPath))
+        if (!string.IsNullOrWhiteSpace(jsonPath))
         {
-            CsvPath = csvPath!;
+            JsonPath = jsonPath!;
         }
         if (batchSize.HasValue)
         {
@@ -130,7 +156,7 @@ public static AppSettings FromEnvironment()
 public void PrintSummary()
 {
     Console.WriteLine("Configuration:");
-    Console.WriteLine($"  CSV_PATH                 = {CsvPath}");
+    Console.WriteLine($"  JSON_PATH                = {JsonPath}");
     Console.WriteLine($"  AZURE_SEARCH_ENDPOINT    = {AzureSearchEndpoint}");
     Console.WriteLine($"  AZURE_SEARCH_INDEX       = {IndexName}");
     Console.WriteLine($"  AZURE_OPENAI_ENDPOINT    = {AzureOpenAiEndpoint}");
@@ -142,23 +168,30 @@ public void PrintSummary()
 }
 
     /// <summary>
-    /// Gets a required environment variable, throwing error if missing/empty.
+    /// Gets a required configuration value, checking appsettings.json first, then environment variables.
     /// </summary>
-    /// <param name="name">Environment variable name</param>
-    /// <returns>Value of environment variable</returns>
+    /// <param name="cfg">Configuration object</param>
+    /// <param name="envName">Environment variable name</param>
+    /// <param name="jsonKey">JSON configuration key path</param>
+    /// <returns>Value of configuration</returns>
     private static string GetRequired(IConfiguration cfg, string envName, string? jsonKey = null)
     {
-        var value = Environment.GetEnvironmentVariable(envName);
-        if (!string.IsNullOrWhiteSpace(value)) return value;
+        // First check JSON configuration (prioritize appsettings.json)
         if (!string.IsNullOrWhiteSpace(jsonKey))
         {
             var jv = cfg[jsonKey];
             if (!string.IsNullOrWhiteSpace(jv)) return jv;
         }
-        // Also check flat key in JSON
+        
+        // Then check environment variable
+        var value = Environment.GetEnvironmentVariable(envName);
+        if (!string.IsNullOrWhiteSpace(value)) return value;
+        
+        // Also check flat key in configuration (fallback)
         var flat = cfg[envName];
         if (!string.IsNullOrWhiteSpace(flat)) return flat;
-        throw new InvalidOperationException($"Missing required environment variable: {envName}");
+        
+        throw new InvalidOperationException($"Missing required configuration: {jsonKey ?? envName}. Please set it in appsettings.json or as environment variable {envName}");
     }
 
     /// <summary>
@@ -166,13 +199,18 @@ public void PrintSummary()
     /// </summary>
     private static string GetOptional(IConfiguration cfg, string envName, string fallback, string? jsonKey = null)
     {
-        var value = Environment.GetEnvironmentVariable(envName);
-        if (!string.IsNullOrWhiteSpace(value)) return value;
+        // First check JSON configuration (prioritize appsettings.json)
         if (!string.IsNullOrWhiteSpace(jsonKey))
         {
             var jv = cfg[jsonKey];
             if (!string.IsNullOrWhiteSpace(jv)) return jv;
         }
+        
+        // Then check environment variable
+        var value = Environment.GetEnvironmentVariable(envName);
+        if (!string.IsNullOrWhiteSpace(value)) return value;
+        
+        // Also check flat key in configuration
         var flat = cfg[envName];
         return string.IsNullOrWhiteSpace(flat) ? fallback : flat;
     }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Net;
 using Azure;
@@ -13,42 +14,42 @@ using CsvHelper;
 namespace ActIngest;
 
 /// <summary>
-/// Main program class for ingesting CSV data into Azure AI Search using OpenAI embeddings.
+/// Main program class for ingesting JSON data into Azure AI Search using OpenAI embeddings.
 /// </summary>
 internal class Program
 {
     /// <summary>
-    /// Entry point for the ingestion utility. Reads CSV, detects dimensions, ensures index,
+    /// Entry point for the ingestion utility. Reads JSON, detects dimensions, ensures index,
     /// and streams batch ingestion w/ embedding calls.
     /// Returns exit code.
     /// </summary>
     /// <param name="args">Command-line arguments</param>
     /// <returns>Exit code: 0 for success, 1 for error</returns>
-    private static async Task<int> Main(string[] args)
+    private static async Task<int> RunIngestionAsync(string[] args)
     {
         try
         {
-            // Parse command-line overrides first so they can supersede env/appsettings defaults.
-            ParseCommandLine(args, out int? cliBatchSize, out int? cliRowsPerDoc, out int? cliMaxRows, out string? cliCsvPath, out bool reportMode);
+        // Parse command-line overrides first so they can supersede env/appsettings defaults.
+        ParseCommandLine(args, out int? cliBatchSize, out int? cliRowsPerDoc, out int? cliMaxRows, out string? cliJsonPath, out bool reportMode);
 
             // Load configuration from environment variables and optional JSON.
             var settings = AppSettings.FromEnvironment();
 
-            // Apply command-line overrides (if provided)
-            settings.ApplyOverrides(cliCsvPath, cliBatchSize, cliRowsPerDoc, cliMaxRows);
+        // Apply command-line overrides (if provided)
+        settings.ApplyOverrides(cliJsonPath, cliBatchSize, cliRowsPerDoc, cliMaxRows);
 
-            // Validate existence of required CSV source file after overrides are applied.
-            if (!File.Exists(settings.CsvPath))
-            {
-                throw new FileNotFoundException($"CSV_PATH '{settings.CsvPath}' does not exist.");
-            }
+        // Validate existence of required JSON source file after overrides are applied.
+        if (!File.Exists(settings.JsonPath))
+        {
+            throw new FileNotFoundException($"JSON_PATH '{settings.JsonPath}' does not exist.");
+        }
 
-            // Handle optional report mode
-            if (reportMode)
-            {
-                await GenerateTheftRecoveryReport(settings.CsvPath);
-                return 0;
-            }
+        // Handle optional report mode
+        if (reportMode)
+        {
+            await GenerateTheftRecoveryReport(settings.JsonPath);
+            return 0;
+        }
 
             settings.PrintSummary();
 
@@ -63,15 +64,16 @@ internal class Program
             int embeddingDimensions = await DetectEmbeddingDimensionsAsync(http, settings);
             Console.WriteLine($"Embedding dimensions: {embeddingDimensions}");
 
-            // Inspect CSV headers and build sanitized field map
-            // Read/inspect header columns from CSV to build field map for indexing.
-            Console.WriteLine($"Reading CSV headers from {settings.CsvPath} ...");
-            var (originalHeaders, sanitizedMap) = ReadCsvHeaders(settings.CsvPath);
-            Console.WriteLine($"Found {originalHeaders.Count} columns.");
+            // Read JSON and get field names
+            Console.WriteLine($"Reading JSON data from {settings.JsonPath} ...");
+            var jsonData = await ReadJsonDataAsync(settings.JsonPath);
+            var (originalHeaders, sanitizedMap) = GetJsonHeaders(jsonData);
+            Console.WriteLine($"Found {originalHeaders.Count} columns in JSON data.");
 
             // Ensure / create the Azure AI Search index
             // Create the Azure AI Search index if it does not exist.
-            await EnsureIndexAsync(indexClient, settings.IndexName, sanitizedMap.Values.ToList(), embeddingDimensions);
+            // Pass empty list since we don't want individual column fields in the index
+            await EnsureIndexAsync(indexClient, settings.IndexName, new List<string>(), embeddingDimensions);
 
             // Ingest rows in batches: read CSV streaming, aggregate rows into group documents, embed, and upload
             // Parameters for batching ingest.
@@ -96,7 +98,7 @@ internal class Program
                 if (currentGroupLines.Count == 0)
                     return;
 
-                string fileName = Path.GetFileNameWithoutExtension(settings.CsvPath);
+                string fileName = Path.GetFileNameWithoutExtension(settings.JsonPath);
                 string id = $"{fileName}-g{currentGroupIndex}";
 
                 string content = string.Join('\n', currentGroupLines).Trim();
@@ -104,7 +106,7 @@ internal class Program
                 {
                     ["id"] = id,
                     ["content"] = content,
-                    ["source"] = Path.GetFullPath(settings.CsvPath),
+                    ["source"] = Path.GetFullPath(settings.JsonPath),
                     ["groupIndex"] = currentGroupIndex,
                     ["rowStart"] = currentGroupStartRow,
                     ["rowEnd"] = rowNumber,
@@ -123,56 +125,111 @@ internal class Program
                 currentGroupIndex++;
             }
 
-            // Main CSV ingestion loop: read, preprocess, batch for embedding/upload
-            using (var reader = new StreamReader(settings.CsvPath))
-            using (var csv = new CsvReader(reader, CultureInfo.InvariantCulture))
+            // Main JSON ingestion loop: process records, batch for embedding/upload
+            foreach (var record in jsonData.EnumerateArray())
             {
-                csv.Read();
-                csv.ReadHeader();
-                var headers = csv.HeaderRecord ?? Array.Empty<string>();
-                while (csv.Read())
+                if (rowNumber >= maxRows) break;
+                rowNumber++;
+
+                if (currentGroupLines.Count == 0)
                 {
-                    if (rowNumber >= maxRows) break;
-                    rowNumber++;
+                    currentGroupStartRow = rowNumber;
+                }
 
-                    if (currentGroupLines.Count == 0)
+                // Build a more semantic, searchable text for this row
+                var rowContent = new StringBuilder();
+                var rowDict = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                
+                // Extract key fields for better semantic understanding
+                string? make = null, model = null, year = null, color = null, vin = null;
+                string? theftCity = null, theftState = null, theftDate = null;
+                string? recoveryDate = null, activeStatus = null;
+                
+                foreach (var property in record.EnumerateObject())
+                {
+                    string? value = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.ToString();
+                    rowDict[property.Name] = value;
+                    
+                    // Capture key fields
+                    if (property.Name.Equals("Make", StringComparison.OrdinalIgnoreCase)) make = value;
+                    else if (property.Name.Equals("Model", StringComparison.OrdinalIgnoreCase)) model = value;
+                    else if (property.Name.Equals("Year", StringComparison.OrdinalIgnoreCase)) year = value;
+                    else if (property.Name.Equals("Color", StringComparison.OrdinalIgnoreCase)) color = value;
+                    else if (property.Name.Equals("VIN", StringComparison.OrdinalIgnoreCase)) vin = value;
+                    else if (property.Name.Contains("Theft City", StringComparison.OrdinalIgnoreCase)) theftCity = value;
+                    else if (property.Name.Contains("Theft State", StringComparison.OrdinalIgnoreCase)) theftState = value;
+                    else if (property.Name.Contains("Theft Date", StringComparison.OrdinalIgnoreCase)) theftDate = value;
+                    else if (property.Name.Contains("Recovery Date", StringComparison.OrdinalIgnoreCase)) recoveryDate = value;
+                    else if (property.Name.Contains("Active Status", StringComparison.OrdinalIgnoreCase)) activeStatus = value;
+                }
+                
+                // Build a more natural language representation
+                if (!string.IsNullOrWhiteSpace(make) || !string.IsNullOrWhiteSpace(model))
+                {
+                    rowContent.Append("Vehicle theft record: ");
+                    
+                    // Vehicle description
+                    if (!string.IsNullOrWhiteSpace(year)) rowContent.Append(year).Append(" ");
+                    if (!string.IsNullOrWhiteSpace(color)) rowContent.Append(color).Append(" ");
+                    if (!string.IsNullOrWhiteSpace(make)) rowContent.Append(make).Append(" ");
+                    if (!string.IsNullOrWhiteSpace(model)) rowContent.Append(model);
+                    
+                    // VIN if available
+                    if (!string.IsNullOrWhiteSpace(vin)) rowContent.Append(" (VIN: ").Append(vin).Append(")");
+                    
+                    // Theft information
+                    if (!string.IsNullOrWhiteSpace(theftDate) || !string.IsNullOrWhiteSpace(theftCity))
                     {
-                        currentGroupStartRow = rowNumber;
+                        rowContent.Append(" was stolen");
+                        if (!string.IsNullOrWhiteSpace(theftDate)) rowContent.Append(" on ").Append(theftDate);
+                        if (!string.IsNullOrWhiteSpace(theftCity)) rowContent.Append(" in ").Append(theftCity);
+                        if (!string.IsNullOrWhiteSpace(theftState)) rowContent.Append(", ").Append(theftState);
                     }
+                    
+                    // Recovery information
+                    if (!string.IsNullOrWhiteSpace(recoveryDate))
+                    {
+                        rowContent.Append(". The vehicle was recovered on ").Append(recoveryDate);
+                    }
+                    else
+                    {
+                        rowContent.Append(". The vehicle has not been recovered");
+                    }
+                    
+                    rowContent.Append(".\n\n");
+                }
+                
+                // Also include structured data for completeness
+                rowContent.Append("Details: ");
+                foreach (var property in record.EnumerateObject())
+                {
+                    string? value = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.ToString();
+                    if (!string.IsNullOrWhiteSpace(value))
+                    {
+                        rowContent.Append(property.Name).Append(": ").Append(value).Append("; ");
+                    }
+                }
+                
+                string rowText = rowContent.ToString().TrimEnd();
+                if (!string.IsNullOrEmpty(rowText))
+                {
+                    currentGroupLines.Add(rowText);
+                    currentGroupRows.Add(rowDict);
+                }
 
-                    // Build a concise, searchable line for this row
-                    var rowContent = new StringBuilder();
-                    var rowDict = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var original in headers)
-                    {
-                        var value = csv.GetField(original);
-                        rowDict[original] = value;
-                        if (!string.IsNullOrWhiteSpace(value))
-                        {
-                            rowContent.Append(original).Append(": ").Append(value).Append('\n');
-                        }
-                    }
-                    string rowText = rowContent.ToString().TrimEnd();
-                    if (!string.IsNullOrEmpty(rowText))
-                    {
-                        currentGroupLines.Add(rowText);
-                        currentGroupRows.Add(rowDict);
-                    }
+                // If we reached the configured rows-per-document, finalize this group
+                if (currentGroupLines.Count >= rowsPerDoc)
+                {
+                    FinalizeGroupAndQueue();
+                }
 
-                    // If we reached the configured rows-per-document, finalize this group
-                    if (currentGroupLines.Count >= rowsPerDoc)
-                    {
-                        FinalizeGroupAndQueue();
-                    }
-
-                    // If we have enough documents queued for an upload, flush
-                    if (embeddingInputs.Count >= batchSize)
-                    {
-                        totalUploaded += await EmbedAndUploadBatchAsync(http, searchClient, settings, embeddingInputs, pendingDocs);
-                        embeddingInputs.Clear();
-                        pendingDocs.Clear();
-                        Console.WriteLine($"Uploaded so far: {totalUploaded} documents.");
-                    }
+                // If we have enough documents queued for an upload, flush
+                if (embeddingInputs.Count >= batchSize)
+                {
+                    totalUploaded += await EmbedAndUploadBatchAsync(http, searchClient, settings, embeddingInputs, pendingDocs);
+                    embeddingInputs.Clear();
+                    pendingDocs.Clear();
+                    Console.WriteLine($"Uploaded so far: {totalUploaded} documents.");
                 }
             }
 
@@ -187,6 +244,47 @@ internal class Program
                 totalUploaded += uploaded;
             }
 
+            // Create and upload summary documents for better LLM understanding
+            Console.WriteLine("Creating summary documents...");
+            var summaryDocs = await CreateSummaryDocumentsAsync(jsonData, settings);
+            if (summaryDocs.Count > 0)
+            {
+                // Upload summary documents in batches
+                var summaryBatches = new List<(List<string> inputs, List<SearchDocument> docs)>();
+                var currentSummaryInputs = new List<string>();
+                var currentSummaryDocs = new List<SearchDocument>();
+                
+                foreach (var doc in summaryDocs)
+                {
+                    currentSummaryInputs.Add(TruncateForEmbedding(doc["content"].ToString(), settings.MaxContentChars));
+                    currentSummaryDocs.Add(doc);
+                    
+                    if (currentSummaryInputs.Count >= batchSize)
+                    {
+                        summaryBatches.Add((new List<string>(currentSummaryInputs), new List<SearchDocument>(currentSummaryDocs)));
+                        currentSummaryInputs.Clear();
+                        currentSummaryDocs.Clear();
+                    }
+                }
+                
+                // Add any remaining documents
+                if (currentSummaryInputs.Count > 0)
+                {
+                    summaryBatches.Add((currentSummaryInputs, currentSummaryDocs));
+                }
+                
+                // Upload all batches
+                int totalSummaryUploaded = 0;
+                foreach (var (inputs, docs) in summaryBatches)
+                {
+                    await EmbedAndUploadBatchAsync(http, searchClient, settings, inputs, docs);
+                    totalSummaryUploaded += docs.Count;
+                }
+                
+                Console.WriteLine($"Summary documents uploaded: {totalSummaryUploaded}");
+                totalUploaded += totalSummaryUploaded;
+            }
+            
             Console.WriteLine($"Ingestion complete. Total documents uploaded: {totalUploaded}");
             return 0;
         }
@@ -204,15 +302,15 @@ internal class Program
     ///   --batch-size | -b <int>
     ///   --rows-per-document | -rpd <int>
     ///   --max-rows | -m <int>
-    ///   --csv-path | -csv <path>
+    ///   --json-path | -json <path>
     ///   -report
     /// </summary>
-    private static void ParseCommandLine(string[] args, out int? batchSize, out int? rowsPerDoc, out int? maxRows, out string? csvPath, out bool report)
+    private static void ParseCommandLine(string[] args, out int? batchSize, out int? rowsPerDoc, out int? maxRows, out string? jsonPath, out bool report)
     {
         batchSize = null;
         rowsPerDoc = null;
         maxRows = null;
-        csvPath = null;
+        jsonPath = null;
         report = false;
 
         for (int i = 0; i < args.Length; i++)
@@ -240,10 +338,10 @@ internal class Program
                 if (!int.TryParse(args[++i], out var v)) throw new ArgumentException("--max-rows must be an integer");
                 maxRows = v;
             }
-            else if (a.Equals("--csv-path", StringComparison.OrdinalIgnoreCase) || a.Equals("-csv", StringComparison.OrdinalIgnoreCase))
+            else if (a.Equals("--json-path", StringComparison.OrdinalIgnoreCase) || a.Equals("-json", StringComparison.OrdinalIgnoreCase))
             {
-                if (i + 1 >= args.Length) throw new ArgumentException("--csv-path requires a value");
-                csvPath = args[++i];
+                if (i + 1 >= args.Length) throw new ArgumentException("--json-path requires a value");
+                jsonPath = args[++i];
             }
         }
     }
@@ -251,97 +349,94 @@ internal class Program
     /// <summary>
     /// Generates a grid-based summarization report for vehicle theft/recovery statistics.
     /// </summary>
-    /// <param name="csvPath">Path to the CSV dataset.</param>
-    private static async Task GenerateTheftRecoveryReport(string csvPath)
+    /// <param name="jsonPath">Path to the JSON dataset.</param>
+    private static async Task GenerateTheftRecoveryReport(string jsonPath)
     {
-        // Use CsvHelper for reading the CSV file
-        using var reader = new StreamReader(csvPath);
-        using var csv = new CsvHelper.CsvReader(reader, CultureInfo.InvariantCulture);
+        // Read JSON file
+        var jsonData = await ReadJsonDataAsync(jsonPath);
 
         // Use StringBuilder for report content
         var sb = new System.Text.StringBuilder();
-
-        // Read headers
-        await csv.ReadAsync();
-        csv.ReadHeader();
-        var headers = csv.HeaderRecord ?? Array.Empty<string>();
-
-        // Indices for target fields
-        var theftCityIdx = Array.FindIndex(headers, h => h.Contains("Theft City", StringComparison.OrdinalIgnoreCase));
-        var theftAreaIdx = Array.FindIndex(headers, h => h.Contains("Theft Area", StringComparison.OrdinalIgnoreCase));
-        var theftStateIdx = Array.FindIndex(headers, h => h.Contains("Theft State", StringComparison.OrdinalIgnoreCase));
-        var makeIdx = Array.FindIndex(headers, h => h.Equals("Make", StringComparison.OrdinalIgnoreCase));
-        var modelIdx = Array.FindIndex(headers, h => h.Equals("Model", StringComparison.OrdinalIgnoreCase));
-        var yearIdx = Array.FindIndex(headers, h => h.Equals("Year", StringComparison.OrdinalIgnoreCase));
-        var colorIdx = Array.FindIndex(headers, h => h.Equals("Color", StringComparison.OrdinalIgnoreCase));
-        var vinIdx = Array.FindIndex(headers, h => h.Equals("VIN", StringComparison.OrdinalIgnoreCase));
-        var recoveryDateIdx = Array.FindIndex(headers, h => h.Contains("Recovery Date", StringComparison.OrdinalIgnoreCase));
-        var theftDateIdx = Array.FindIndex(headers, h => h.Contains("Theft Date", StringComparison.OrdinalIgnoreCase));
-        var theftStateIdx2 = theftStateIdx; // For table consistency
 
         // Summary structures
         var totalThefts = 0;
         var recoveredTotal = 0;
         var cityStats = new Dictionary<string, (int thefts, int recoveries, Dictionary<string, int> carModelCounts, List<(string? state, string? vin, string? make, string? model, string? year, string? color, bool recovered)>)>(StringComparer.OrdinalIgnoreCase);
 
-        // NEW: Per-location, per-year theft count for projection
+        // Per-location, per-year theft count for projection
         var locationYearThefts = new Dictionary<string, SortedDictionary<int, int>>(StringComparer.OrdinalIgnoreCase);
 
-        // Grid analysis
-        while (await csv.ReadAsync())
+        // Process JSON array
+        if (jsonData.ValueKind == JsonValueKind.Array)
         {
-            totalThefts++;
-            string city = theftCityIdx >= 0 ? csv.GetField(theftCityIdx) ?? "" : "";
-            string area = theftAreaIdx >= 0 ? csv.GetField(theftAreaIdx) ?? "" : "";
-            string state = theftStateIdx >= 0 ? csv.GetField(theftStateIdx) ?? "" : "";
-            string make = makeIdx >= 0 ? csv.GetField(makeIdx) ?? "" : "";
-            string model = modelIdx >= 0 ? csv.GetField(modelIdx) ?? "" : "";
-            string year = yearIdx >= 0 ? csv.GetField(yearIdx) ?? "" : "";
-            string color = colorIdx >= 0 ? csv.GetField(colorIdx) ?? "" : "";
-            string vin = vinIdx >= 0 ? csv.GetField(vinIdx) ?? "" : "";
-            string keyLocation = !string.IsNullOrWhiteSpace(area) ? area : (!string.IsNullOrWhiteSpace(city) ? city : state);
-
-            if (string.IsNullOrWhiteSpace(keyLocation)) keyLocation = "Unknown";
-
-            // Parse theft year for projection
-            int theftYear = 0;
-            if (theftDateIdx >= 0)
+            foreach (var record in jsonData.EnumerateArray())
             {
-                var theftDateStr = csv.GetField(theftDateIdx);
+                totalThefts++;
+                
+                // Extract field values from JSON
+                string GetFieldValue(JsonElement element, string fieldName)
+                {
+                    foreach (var prop in element.EnumerateObject())
+                    {
+                        if (prop.Name.Equals(fieldName, StringComparison.OrdinalIgnoreCase) ||
+                            prop.Name.Contains(fieldName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return prop.Value.ValueKind == JsonValueKind.Null ? "" : prop.Value.ToString();
+                        }
+                    }
+                    return "";
+                }
+                
+                string city = GetFieldValue(record, "Theft City");
+                string area = GetFieldValue(record, "Theft Area");
+                string state = GetFieldValue(record, "Theft State");
+                string make = GetFieldValue(record, "Make");
+                string model = GetFieldValue(record, "Model");
+                string year = GetFieldValue(record, "Year");
+                string color = GetFieldValue(record, "Color");
+                string vin = GetFieldValue(record, "VIN");
+                string recoveryDate = GetFieldValue(record, "Recovery Date");
+                string theftDateStr = GetFieldValue(record, "Theft Date");
+                
+                string keyLocation = !string.IsNullOrWhiteSpace(area) ? area : (!string.IsNullOrWhiteSpace(city) ? city : state);
+                if (string.IsNullOrWhiteSpace(keyLocation)) keyLocation = "Unknown";
+
+                // Parse theft year for projection
+                int theftYear = 0;
                 if (!string.IsNullOrWhiteSpace(theftDateStr) && DateTime.TryParse(theftDateStr, out var theftDate))
                 {
                     theftYear = theftDate.Year;
                 }
-            }
-            if (theftYear > 0)
-            {
-                if (!locationYearThefts.TryGetValue(keyLocation, out var yearMap))
-                    yearMap = locationYearThefts[keyLocation] = new SortedDictionary<int, int>();
-                if (!yearMap.ContainsKey(theftYear))
-                    yearMap[theftYear] = 0;
-                yearMap[theftYear]++;
-            }
+                if (theftYear > 0)
+                {
+                    if (!locationYearThefts.TryGetValue(keyLocation, out var yearMap))
+                        yearMap = locationYearThefts[keyLocation] = new SortedDictionary<int, int>();
+                    if (!yearMap.ContainsKey(theftYear))
+                        yearMap[theftYear] = 0;
+                    yearMap[theftYear]++;
+                }
 
-            bool isRecovered = recoveryDateIdx >= 0 && !string.IsNullOrWhiteSpace(csv.GetField(recoveryDateIdx));
-            if (isRecovered)
-                recoveredTotal++;
+                bool isRecovered = !string.IsNullOrWhiteSpace(recoveryDate);
+                if (isRecovered)
+                    recoveredTotal++;
 
-            if (!cityStats.TryGetValue(keyLocation, out var stats))
-                stats = (0, 0, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), new List<(string?, string?, string?, string?, string?, string?, bool)>());
-            stats.thefts++;
-            if (isRecovered)
-                stats.recoveries++;
+                if (!cityStats.TryGetValue(keyLocation, out var stats))
+                    stats = (0, 0, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), new List<(string?, string?, string?, string?, string?, string?, bool)>());
+                stats.thefts++;
+                if (isRecovered)
+                    stats.recoveries++;
 
-            string makeModel = $"{make} {model}".Trim();
-            if (!string.IsNullOrWhiteSpace(makeModel))
-            {
-                if (!stats.carModelCounts.ContainsKey(makeModel))
-                    stats.carModelCounts[makeModel] = 0;
-                stats.carModelCounts[makeModel]++;
+                string makeModel = $"{make} {model}".Trim();
+                if (!string.IsNullOrWhiteSpace(makeModel))
+                {
+                    if (!stats.carModelCounts.ContainsKey(makeModel))
+                        stats.carModelCounts[makeModel] = 0;
+                    stats.carModelCounts[makeModel]++;
+                }
+                // Add this theft to detail list
+                stats.Item4.Add((state, vin, make, model, year, color, isRecovered));
+                cityStats[keyLocation] = stats;
             }
-            // Add this theft to detail list
-            stats.Item4.Add((state, vin, make, model, year, color, isRecovered));
-            cityStats[keyLocation] = stats;
         }
 
         // Output markdown grid report to StringBuilder
@@ -735,6 +830,61 @@ internal class Program
     }
 
     /// <summary>
+    /// Reads JSON data from file and returns as JsonElement array.
+    /// </summary>
+    /// <param name="jsonPath">Path to JSON file</param>
+    /// <returns>Array of JSON elements</returns>
+    private static async Task<JsonElement> ReadJsonDataAsync(string jsonPath)
+    {
+        using var stream = File.OpenRead(jsonPath);
+        var jsonDocument = await JsonDocument.ParseAsync(stream);
+        return jsonDocument.RootElement.Clone();
+    }
+
+    /// <summary>
+    /// Extracts headers from JSON data and creates sanitized field map.
+    /// </summary>
+    /// <param name="jsonData">JSON array data</param>
+    /// <returns>Tuple of original headers and sanitized mapping</returns>
+    private static (List<string> headers, Dictionary<string, string> sanitizedMap) GetJsonHeaders(JsonElement jsonData)
+    {
+        var headers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        
+        // Get all unique property names from the JSON array
+        if (jsonData.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var element in jsonData.EnumerateArray())
+            {
+                if (element.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        headers.Add(property.Name);
+                    }
+                }
+            }
+        }
+        
+        var headerList = headers.ToList();
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        
+        foreach (var h in headerList)
+        {
+            var s = SanitizeFieldName(h);
+            // Ensure uniqueness after sanitization
+            string unique = s;
+            int i = 1;
+            while (map.Values.Contains(unique, StringComparer.OrdinalIgnoreCase))
+            {
+                unique = $"{s}_{i++}";
+            }
+            map[h] = unique;
+        }
+        
+        return (headerList, map);
+    }
+
+    /// <summary>
     /// Ensures the Azure Search index exists, creating it if missing.
     /// </summary>
     /// <param name="indexClient">Azure SearchIndexClient</param>
@@ -769,10 +919,10 @@ internal class Program
     }
 
     /// <summary>
-    /// Builds an Azure Search index schema definition including required fields and CSV columns.
+    /// Builds an Azure Search index schema definition including only required fields.
     /// </summary>
     /// <param name="indexName">Target index name</param>
-    /// <param name="sanitizedFieldNames">Field names from CSV</param>
+    /// <param name="sanitizedFieldNames">Field names from data (not used anymore)</param>
     /// <param name="vectorDimensions">Vector dimensions for embedding field</param>
     /// <returns>SearchIndex definition object</returns>
     private static SearchIndex BuildIndex(string indexName, List<string> sanitizedFieldNames, int vectorDimensions)
@@ -798,24 +948,7 @@ internal class Program
             }
         };
 
-        // Add original CSV columns as filterable string fields
-        foreach (var f in sanitizedFieldNames)
-        {
-            if (f.Equals("id", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("content", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("source", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("rowNumber", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("groupIndex", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("rowStart", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("rowEnd", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("documentRowCount", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("rows_json", StringComparison.OrdinalIgnoreCase) ||
-                f.Equals("contentVector", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            fields.Add(new SimpleField(f, SearchFieldDataType.String) { IsFilterable = true, IsSortable = false, IsFacetable = false });
-        }
+        // NOTE: We no longer add individual column fields since the data is aggregated into the content field
 
         var index = new SearchIndex(indexName!)
         {
@@ -843,5 +976,174 @@ internal class Program
         };
 
         return index;
+    }
+
+    /// <summary>
+    /// Creates summary documents that aggregate statistics for better LLM understanding.
+    /// </summary>
+    private static async Task<List<SearchDocument>> CreateSummaryDocumentsAsync(JsonElement jsonData, AppSettings settings)
+    {
+        var summaryDocs = new List<SearchDocument>();
+        
+        // Aggregate statistics
+        var makeModelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var locationCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var yearCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var colorCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int totalVehicles = 0;
+        int recoveredCount = 0;
+        
+        if (jsonData.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var record in jsonData.EnumerateArray())
+            {
+                totalVehicles++;
+                
+                // Extract values
+                string? make = null, model = null, year = null, color = null;
+                string? theftCity = null, theftState = null, recoveryDate = null;
+                
+                foreach (var property in record.EnumerateObject())
+                {
+                    string? value = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.ToString();
+                    
+                    if (property.Name.Equals("Make", StringComparison.OrdinalIgnoreCase)) make = value;
+                    else if (property.Name.Equals("Model", StringComparison.OrdinalIgnoreCase)) model = value;
+                    else if (property.Name.Equals("Year", StringComparison.OrdinalIgnoreCase)) year = value;
+                    else if (property.Name.Equals("Color", StringComparison.OrdinalIgnoreCase)) color = value;
+                    else if (property.Name.Contains("Theft City", StringComparison.OrdinalIgnoreCase)) theftCity = value;
+                    else if (property.Name.Contains("Theft State", StringComparison.OrdinalIgnoreCase)) theftState = value;
+                    else if (property.Name.Contains("Recovery Date", StringComparison.OrdinalIgnoreCase)) recoveryDate = value;
+                }
+                
+                // Count make/model
+                if (!string.IsNullOrWhiteSpace(make) && !string.IsNullOrWhiteSpace(model))
+                {
+                    string makeModel = $"{make} {model}";
+                    makeModelCounts[makeModel] = makeModelCounts.GetValueOrDefault(makeModel, 0) + 1;
+                }
+                
+                // Count location
+                string location = !string.IsNullOrWhiteSpace(theftCity) ? $"{theftCity}, {theftState}" : theftState ?? "Unknown";
+                if (!string.IsNullOrWhiteSpace(location))
+                {
+                    locationCounts[location] = locationCounts.GetValueOrDefault(location, 0) + 1;
+                }
+                
+                // Count year
+                if (!string.IsNullOrWhiteSpace(year))
+                {
+                    yearCounts[year] = yearCounts.GetValueOrDefault(year, 0) + 1;
+                }
+                
+                // Count color
+                if (!string.IsNullOrWhiteSpace(color))
+                {
+                    colorCounts[color] = colorCounts.GetValueOrDefault(color, 0) + 1;
+                }
+                
+                // Count recovered
+                if (!string.IsNullOrWhiteSpace(recoveryDate))
+                {
+                    recoveredCount++;
+                }
+            }
+        }
+        
+        // Create summary document for most stolen vehicles
+        var topMakeModels = makeModelCounts.OrderByDescending(x => x.Value).Take(20).ToList();
+        var makeModelSummary = new StringBuilder();
+        makeModelSummary.AppendLine("Vehicle Theft Statistics Summary - Most Commonly Stolen Vehicles:\n");
+        makeModelSummary.AppendLine("This document contains comprehensive statistics about the most frequently stolen vehicle makes and models.");
+        makeModelSummary.AppendLine($"\nTotal vehicles in database: {totalVehicles:N0}");
+        makeModelSummary.AppendLine($"Total vehicles recovered: {recoveredCount:N0} ({(recoveredCount * 100.0 / Math.Max(totalVehicles, 1)):F1}%)\n");
+        makeModelSummary.AppendLine("Top 20 Most Commonly Stolen Vehicle Makes and Models:\n");
+        
+        int rank = 1;
+        foreach (var (makeModel, count) in topMakeModels)
+        {
+            double percentage = (count * 100.0) / Math.Max(totalVehicles, 1);
+            makeModelSummary.AppendLine($"{rank}. {makeModel}: {count:N0} thefts ({percentage:F2}% of all thefts)");
+            rank++;
+        }
+        
+        summaryDocs.Add(new SearchDocument
+        {
+            ["id"] = "summary-most-stolen-vehicles",
+            ["content"] = makeModelSummary.ToString(),
+            ["source"] = "Aggregated Statistics",
+            ["groupIndex"] = -1,
+            ["rowStart"] = 0,
+            ["rowEnd"] = totalVehicles,
+            ["documentRowCount"] = totalVehicles,
+            ["rowNumber"] = 0,
+            ["rows_json"] = "{}"  // Empty JSON for summary docs
+        });
+        
+        // Create summary document for locations
+        var topLocations = locationCounts.OrderByDescending(x => x.Value).Take(20).ToList();
+        var locationSummary = new StringBuilder();
+        locationSummary.AppendLine("Vehicle Theft Statistics Summary - Theft Locations:\n");
+        locationSummary.AppendLine("This document contains statistics about where vehicles are most commonly stolen.");
+        locationSummary.AppendLine($"\nTotal theft locations tracked: {locationCounts.Count:N0}\n");
+        locationSummary.AppendLine("Top 20 Vehicle Theft Locations:\n");
+        
+        rank = 1;
+        foreach (var (location, count) in topLocations)
+        {
+            double percentage = (count * 100.0) / Math.Max(totalVehicles, 1);
+            locationSummary.AppendLine($"{rank}. {location}: {count:N0} thefts ({percentage:F2}% of all thefts)");
+            rank++;
+        }
+        
+        summaryDocs.Add(new SearchDocument
+        {
+            ["id"] = "summary-theft-locations",
+            ["content"] = locationSummary.ToString(),
+            ["source"] = "Aggregated Statistics",
+            ["groupIndex"] = -2,
+            ["rowStart"] = 0,
+            ["rowEnd"] = totalVehicles,
+            ["documentRowCount"] = totalVehicles,
+            ["rowNumber"] = 0,
+            ["rows_json"] = "{}"  // Empty JSON for summary docs
+        });
+        
+        // Create summary document for vehicle years
+        var topYears = yearCounts.OrderByDescending(x => x.Value).Take(20).ToList();
+        var yearSummary = new StringBuilder();
+        yearSummary.AppendLine("Vehicle Theft Statistics Summary - Vehicle Years:\n");
+        yearSummary.AppendLine("This document contains statistics about which model years are most commonly stolen.");
+        yearSummary.AppendLine("\nMost Commonly Stolen Vehicle Years:\n");
+        
+        foreach (var (year, count) in topYears)
+        {
+            double percentage = (count * 100.0) / Math.Max(totalVehicles, 1);
+            yearSummary.AppendLine($"Year {year}: {count:N0} thefts ({percentage:F2}% of all thefts)");
+        }
+        
+        summaryDocs.Add(new SearchDocument
+        {
+            ["id"] = "summary-vehicle-years",
+            ["content"] = yearSummary.ToString(),
+            ["source"] = "Aggregated Statistics",
+            ["groupIndex"] = -3,
+            ["rowStart"] = 0,
+            ["rowEnd"] = totalVehicles,
+            ["documentRowCount"] = totalVehicles,
+            ["rowNumber"] = 0,
+            ["rows_json"] = "{}"  // Empty JSON for summary docs
+        });
+        
+        return summaryDocs;
+    }
+
+    /// <summary>
+    /// Entrypoint for the ingestion utility.
+    /// This ensures configuration diagnostics are printed and real config loading is used.
+    /// </summary>
+    static async Task Main(string[] args)
+    {
+        Environment.Exit(await RunIngestionAsync(args));
     }
 }
