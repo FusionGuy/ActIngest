@@ -1,3 +1,11 @@
+// ============================================================================
+// Copyright 2025 Planet Technologies, Inc.
+// Author: Marc Merritt (mmerritt@goplanet.com)
+// File: TestSearch.cs
+// Description: Example search queries against Azure AI Search index used by ingestion.
+// License: All rights reserved.
+// ============================================================================
+
 using System;
 using System.Linq;
 using System.Threading.Tasks;
@@ -10,6 +18,8 @@ namespace ActIngest
     class TestSearch
     {
         // Renamed test entrypoint to prevent clash with main program entrypoint.
+        // Demonstrates typical usage of the Azure SearchClient for keyword queries,
+        // selection of limited fields, and pagination via Size.
         public static async Task TestSearchMain(string[] args)
         {
             var endpoint = Environment.GetEnvironmentVariable("AZURE_SEARCH_ENDPOINT");
@@ -22,6 +32,8 @@ namespace ActIngest
                 return;
             }
     
+            // Construct a client capable of issuing both full-text and vector-enabled searches,
+            // depending on index configuration. Here we use keyword search with field selection.
             var searchClient = new SearchClient(new Uri(endpoint), indexName, new AzureKeyCredential(key));
     
             Console.WriteLine("Searching for 'most commonly stolen vehicles'...");

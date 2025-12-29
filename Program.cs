@@ -1,3 +1,11 @@
+// ============================================================================
+// Copyright 2025 Planet Technologies, Inc.
+// Author: Marc Merritt (mmerritt@goplanet.com)
+// File: Program.cs
+// Description: Ingestion utility for Azure AI Search with OpenAI embeddings.
+// License: All rights reserved.
+// ============================================================================
+
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -33,6 +41,19 @@ internal class Program
 
         // Apply command-line overrides (if provided)
         settings.ApplyOverrides(cliJsonPath, cliBatchSize, cliRowsPerDoc, cliMaxRows);
+
+            // Pipeline Overview:
+            // 1. Parse CLI args to override configuration.
+            // 2. Load AppSettings from environment and appsettings.json.
+            // 3. Validate the existence of the source JSON file after overrides.
+            // 4. Initialize Azure Search clients (index and document operations).
+            // 5. Detect embedding vector dimensions by probing the embedding model.
+            // 6. Read JSON dataset and extract headers (schema-agnostic approach).
+            // 7. Ensure the Azure AI Search index exists (create or update schema).
+            // 8. Stream records, aggregate rows into documents to reduce API calls.
+            // 9. Batch embedding requests, attach vectors, and upload documents.
+            // 10. Generate dataset-level summary documents and ingest them.
+            // Notes: Grouping and batching improve throughput and relevance.
 
         // Validate existence of required JSON source file after overrides are applied.
         if (!File.Exists(settings.JsonPath))
@@ -82,6 +103,10 @@ internal class Program
             int currentGroupStartRow = 0;
             int currentGroupIndex = 0;
 
+            // Finalize current group by constructing a SearchDocument and queueing it
+            // for embedding and upload. This aggregates up to RowsPerDocument rows into
+            // a single semantic chunk, which improves vector search performance and
+            // reduces the number of embedding API calls.
             void FinalizeGroupAndQueue()
             {
                 if (currentGroupLines.Count == 0)
@@ -542,6 +567,11 @@ internal class Program
     /// <returns>SearchIndex definition object</returns>
     private static SearchIndex BuildIndex(string indexName, List<string> sanitizedFieldNames, int vectorDimensions)
     {
+        // Define a minimal, search-optimized schema:
+        // - 'content' holds aggregated textual data for full-text and semantic search.
+        // - 'contentVector' stores embeddings enabling vector similarity queries.
+        // - Grouping metadata fields (rowStart/rowEnd/groupIndex) support filtering and diagnostics.
+        // - 'rows_json' provides raw row retrieval content without being searchable.
         var fields = new List<SearchField>
         {
             new SimpleField("id", SearchFieldDataType.String) { IsKey = true, IsFilterable = true },

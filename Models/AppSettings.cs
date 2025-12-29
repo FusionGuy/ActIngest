@@ -1,3 +1,11 @@
+// ============================================================================
+// Copyright 2025 Planet Technologies, Inc.
+// Author: Marc Merritt (mmerritt@goplanet.com)
+// File: Models/AppSettings.cs
+// Description: Configuration model and loader for ingestion utility.
+// License: All rights reserved.
+// ============================================================================
+
 using Microsoft.Extensions.Configuration;
 
 namespace ActIngest;
@@ -82,6 +90,10 @@ public static AppSettings FromEnvironment()
         Console.WriteLine($"appsettings.json found at {appSettingsPath}.");
     }
 
+    // Build configuration with explicit precedence order:
+    // 1) appsettings.json (checked first for default values)
+    // 2) appsettings.local.json (optional local overrides)
+    // 3) Environment variables (final overrides for deployment)
     var builder = new ConfigurationBuilder()
         .SetBasePath(basePath)
         .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
@@ -90,7 +102,9 @@ public static AppSettings FromEnvironment()
 
     var cfg = builder.Build();
 
-    // Print all config key/value pairs for diagnostics
+    // Diagnostic output:
+    // Enumerate and print configuration keys, redacting sensitive values (e.g., *Key).
+    // This aids troubleshooting without exposing secrets.
     Console.WriteLine("Configuration values loaded:");
     foreach (var kv in cfg.AsEnumerable())
     {
